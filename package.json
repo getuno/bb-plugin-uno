@@ -1,0 +1,31 @@
+{
+  "name": "bb-plugin-uno",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Run your bb threads on your own Uno cloud computer.",
+  "license": "MIT",
+  "keywords": ["bb-plugin"],
+  "engines": {
+    "bbPluginSdk": ">=0.6.0 <1"
+  },
+  "bb": {
+    "name": "Uno Computer [Early access]",
+    "description": "Run your bb threads on your own Uno cloud computer.",
+    "branding": { "icon": "Cloud" },
+    "server": "./server.ts",
+    "skills": ["skills"]
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.105",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.0",
+    "vitest": "^4.1.1"
+  }
+}
