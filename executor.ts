@@ -2,8 +2,9 @@ import { gzipSync } from "node:zlib";
 import type { MachineExecutor } from "@get-bb/plugin-sdk";
 import { UnoApiError, type UnoClient, type UnoRun } from "./uno-client.js";
 
-// Uno runs a script as `uno` (or `unowork` on a trial computer). bb has to live
-// under `unowork`: that is where the Claude and Codex sign-ins are. `/run` has
+// Uno runs a script as `uno` (or `unowork` on a trial computer). On an Uno Work
+// computer bb has to live under `unowork`: that is where the Claude and Codex
+// sign-ins are. A plain server has no `unowork`, there it stays `uno`. `/run` has
 // no stdin, so stdin travels inside the script: Uno never stores script text,
 // and bb's stdin holds the enrollment credential. A script is capped at 64 KB
 // and bb's installer alone is close to that, hence gzip.
@@ -23,7 +24,9 @@ export function runScript(command: string[], stdin: string): string {
   const inner = `export XDG_RUNTIME_DIR=/run/user/$(id -u); cd ~ && ${command.map(shellQuote).join(" ")}`;
   return [
     `run_as_unowork() {`,
-    `  if [ "$(id -un)" = unowork ]; then bash -lc "$1"; else sudo -n -H -u unowork bash -lc "$1"; fi`,
+    `  if [ "$(id -un)" = unowork ]; then bash -lc "$1"`,
+    `  elif id unowork >/dev/null 2>&1; then sudo -n -H -u unowork bash -lc "$1"`,
+    `  else sudo -n loginctl enable-linger "$(id -un)" >/dev/null 2>&1 || true; bash -lc "$1"; fi`,
     `}`,
     `printf %s ${packed} | base64 -d | gzip -dc | run_as_unowork ${shellQuote(inner)}`,
   ].join("\n");

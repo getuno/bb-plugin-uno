@@ -1,23 +1,38 @@
 ---
 name: uno-computer
-description: Connect this bb to the person's Uno cloud computer and run threads there. Use when they mention Uno or want threads on a cloud computer.
+description: Work with the person's Uno account from bb - cloud computers, commands on them, sites, Spark apps, databases, plan and usage - and run threads on their Uno computer. Use when they mention Uno or want something online or on a cloud computer.
 ---
 
-# Uno computer
+# Uno in bb
 
-An Uno computer is a bb machine in the cloud. This bb stays the server: if it
-is off, threads on the computer can't be reached and may stop.
+The person connects and manages Uno on the **Uno** page of bb's sidebar, without
+a terminal. Not connected yet: send them there, or run `bb uno connect` and give
+them the link it prints.
 
-- `bb uno connect --code <code> [--computer <id>]` connects with the one-time
-  code from uno.place. Without `--code` it prints a link: give it to the person,
-  and after they approve run `bb uno connect` again.
-- `bb uno status` shows the connection, `bb uno computers` lists computers.
-- After connecting, choose the Uno machine when starting a thread:
-  `bb thread spawn --project <id> --machine "Uno: <name>" --prompt "..."`.
+## Do things on Uno
 
-The first time, a thread may stop because Claude or Codex is not signed in on
-the computer. Run `bb machine provider-cli status "Uno: <name>"` and tell the
-person to sign in from a terminal on that machine.
+- `uno_guide` finds the endpoint. Read it before you call something new.
+- `uno_api` calls it. Reads run at once. Anything that changes or deletes shows
+  the person a button, so say in `why` what they get. After a no, stop and ask.
+- `uno_publish_site` puts a folder of this thread's workspace online.
+- You can't pay or change the plan. `GET /api/v1/account/status` and
+  `GET /api/v1/agent/next` have the links for the person.
+- Never ask for an Uno key and never write one anywhere: the plugin holds it.
 
-`bb machine remove` only disconnects bb. The computer and its files stay on the
-Uno account. Computers are created at uno.place: this plugin can't create one.
+Run a command: `POST /api/v1/boxes/<id>/run` with
+`{"script": "...", "shutdown": "keep", "wait_s": 30}`, then
+`GET /api/v1/boxes/<id>/runs/<run_id>?wait_s=30` until it has an `exit_code`.
+
+## Threads on an Uno computer
+
+An Uno computer is a bb machine. This bb stays the server: if it is off, threads
+on the computer can't be reached and may stop.
+
+- The person adds one with "Add to bb" on the Uno page. `bb uno status` and
+  `bb uno computers` show what there is.
+- `bb thread spawn --project <id> --machine "Uno: <name>" --prompt "..."`.
+- The first thread may stop because Claude or Codex is not signed in there. Run
+  `bb machine provider-cli status "Uno: <name>"` and tell the person to sign in
+  from the Terminal button on the Uno page.
+
+`bb machine remove` only disconnects bb. The computer and its files stay.

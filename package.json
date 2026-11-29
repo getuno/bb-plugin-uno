@@ -1,8 +1,8 @@
 {
   "name": "bb-plugin-uno",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "type": "module",
-  "description": "Run your bb threads on your own Uno cloud computer. It wakes when you send a message.",
+  "description": "Run threads on your own cloud computer and put sites and bots online. Agents ask before important steps.",
   "license": "MIT",
   "keywords": [
     "bb-plugin",
@@ -10,36 +10,51 @@
     "cloud-computer",
     "remote-machine",
     "vm",
-    "claude-code",
-    "codex"
+    "hosting",
+    "deploy",
+    "telegram-bot"
   ],
   "engines": {
-    "bbPluginSdk": ">=0.6.0 <1"
+    "bbPluginSdk": ">=0.6.157 <1"
   },
   "bb": {
-    "name": "Uno Computer",
-    "description": "Run your bb threads on your own Uno cloud computer. It wakes when you send a message.",
+    "name": "Uno",
+    "description": "Run threads on your own cloud computer and put sites and bots online. Agents ask before important steps.",
     "branding": {
       "icon": "Cloud"
     },
     "server": "./server.ts",
     "skills": [
       "skills"
-    ]
+    ],
+    "app": "./app.tsx"
   },
   "bbMarketplace": {
-    "category": "cloud-and-remote"
+    "category": "cloud-and-remote",
+    "screenshots": [
+      "./screenshots/uno-page.png",
+      "./screenshots/approval.png",
+      "./screenshots/connect.png"
+    ]
   },
   "scripts": {
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@radix-ui/react-slot": "^1.5.0",
+    "fflate": "^0.8.3",
     "zod": "^4.3.6"
   },
   "devDependencies": {
     "@get-bb/plugin-sdk": "0.6.157",
     "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "sonner": "^1.7.4",
+    "tailwind-merge": "^3.7.0",
     "typescript": "^5.9.0",
     "vitest": "^4.1.1"
   }

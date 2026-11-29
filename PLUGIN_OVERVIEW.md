@@ -1,31 +1,30 @@
-Adds your [Uno](https://uno.place) computer to bb as a machine. Threads you start there use its memory, disk and network. Your bb stays where it is.
-
-## What you get
-
-- Your Uno computer in the machine list when you start a thread.
-- Claude Code and Codex threads on that computer.
-- A sleeping computer wakes when you send a message, and stays awake while a thread works.
-- `bb uno connect`, `bb uno status` and `bb uno computers`.
+Adds a **Uno** page to bb: your plan, your cloud computers and a button for each of them. Threads run on the computer's memory, disk and network. No terminal needed.
 
 ## Connect
 
-1. Sign bb in: `bb account login`. The computer has to reach your bb.
-2. Get your line at [console.uno.place/access?app=bb](https://console.uno.place/access?app=bb) and paste it into a terminal in bb.
-3. Sign in to Claude or Codex on the computer once.
-4. Pick the Uno machine when you start a thread.
+1. Open Uno in the sidebar and press Connect Uno.
+2. Press Approve in the browser. No account yet? Sign up on the same page.
+3. Press Add to bb next to a computer. The first time, sign in to bb, Claude or Codex with the buttons there.
 
-Installed from the marketplace? Run `bb uno connect`, open the link it prints, approve, and run it again.
+## What you get
+
+- Your plan, memory and disk on one page. A payment page opens only when you choose to pay.
+- Create, wake, put to sleep and restart computers. Open a terminal or a new thread on them.
+- A sleeping computer wakes when you send a message, and stays awake while a thread works.
+- Agents can work with your Uno account: run commands, publish a folder as a site, put a bot on Spark, make snapshots, read usage.
+
+## Who decides
+
+Agents read without asking. Running a command, publishing, creating, opening to the internet and deleting wait for your button. Paying and changing the plan stay yours. Agents never see the Uno key.
 
 ## What you need
 
-- An Uno account with a computer. Plus has 2 cores, 2 GB of memory and 20 GB of disk: $20 a month + VAT, free for 3 days with a card.
-- A getbb.app account for remote access.
+- An Uno account. A site and a small bot are free. A computer needs a plan: Small from $5, Plus $20 a month + VAT. A free trial of 3 days needs a card.
+- A getbb.app account, so the computer can reach your bb.
 - Your own Claude or Codex subscription.
 
 ## Limits
 
-- Early access, built on experimental bb APIs. This is an Uno plugin, not an official bb one.
+- Early access, built on experimental bb APIs. Made by [Uno](https://uno.place), not by bb.
 - Your bb stays the server. If the computer running it is off, threads can't be reached and may stop.
-- The plugin can't create or delete Uno computers. `bb machine remove` only disconnects.
-- The Uno key lasts 90 days. After that, connect again.
-- The plugin sends commands to your Uno computer through the Uno API and keeps the key as a bb secret setting. The code is public and under 800 lines.
+- Uno keys last 90 days. After that, press Connect Uno again.

@@ -1,7 +1,8 @@
 // Uno API, the few calls this plugin needs. The key comes from the agent
-// device flow (POST /api/v1/agent/connect): it can wake, sleep and run commands
-// on a computer, but it cannot create one or spend money.
+// device flow (POST /api/v1/agent/connect): computers, sites, Spark, secrets. It
+// cannot spend money, change the plan or make other keys. It never leaves here.
 
+export const SPARK_BASE = "https://api.spark.uno4.me";
 export const DEFAULT_API_BASE = "https://console.uno.place";
 
 export class UnoApiError extends Error {
@@ -19,6 +20,30 @@ export interface UnoComputer {
   id: number;
   name: string;
   status: string;
+  ramMb: number;
+  vcpu: number;
+  diskGb: number;
+  /** A throwaway machine started by a command, not a computer of the person. */
+  temporary: boolean;
+}
+
+export interface UnoQuota {
+  used: number;
+  limit: number;
+}
+
+export interface UnoAccount {
+  plan: { name: string; status: string; priceUsd: number } | null;
+  renewal: string | null;
+  memory: UnoQuota | null;
+  disk: UnoQuota | null;
+  needs: { text: string; url: string }[];
+  manageUrl: string;
+}
+
+export interface UnoOffers {
+  offers: { text: string; url: string }[];
+  trial: { slug: string; name: string; days: number; thenUsd: number } | null;
 }
 
 export interface UnoRun {
@@ -41,6 +66,44 @@ export interface DeviceStart {
 }
 
 type Fetch = typeof fetch;
+type Json = Record<string, unknown>;
+
+function record(value: unknown): Json {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Json)
+    : {};
+}
+
+function list(value: unknown): Json[] {
+  return Array.isArray(value) ? value.map(record) : [];
+}
+
+function text(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function num(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+/** Only Uno's and Stripe's own pages are ever opened. */
+export function safeUrl(value: unknown, base: string): string | null {
+  try {
+    const url = new URL(text(value));
+    if (url.origin === new URL(base).origin) return url.href;
+    if (url.protocol !== "https:") return null;
+    return /(^|\.)(uno\.place|uno4\.dev|stripe\.com)$/u.test(url.hostname)
+      ? url.href
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function quota(value: unknown): UnoQuota | null {
+  const body = record(value);
+  return num(body.limit) > 0 ? { used: num(body.used), limit: num(body.limit) } : null;
+}
 
 async function parse(response: Response): Promise<Record<string, unknown>> {
   const text = await response.text();
@@ -50,7 +113,7 @@ async function parse(response: Response): Promise<Record<string, unknown>> {
       ? (value as Record<string, unknown>)
       : {};
   } catch {
-    return { error: text.slice(0, 200) };
+    return { text: text.slice(0, 40_000), error: text.slice(0, 200) };
   }
 }
 
@@ -115,13 +178,17 @@ export class UnoClient {
   }
 
   /** The key, or null while the person has not approved yet. */
-  async claimKey(deviceCode: string, waitS: number): Promise<string | null> {
+  async claimKey(
+    deviceCode: string,
+    waitS: number,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
     try {
       const body = await this.request("POST", "/api/v1/agent/connect/token", {
         device_code: deviceCode,
         wait: waitS,
         format: "json",
-      });
+      }, signal);
       const key = body.token;
       if (typeof key !== "string" || key === "")
         throw new UnoApiError(502, "NO_KEY", "Uno did not return a key");
@@ -139,7 +206,17 @@ export class UnoClient {
     if (!Array.isArray(rows)) return [];
     return rows.flatMap((row: Record<string, unknown>) =>
       typeof row.id === "number" && typeof row.name === "string"
-        ? [{ id: row.id, name: row.name, status: String(row.status ?? "") }]
+        ? [
+            {
+              id: row.id,
+              name: row.name === "" ? `computer ${row.id}` : row.name,
+              status: String(row.status ?? ""),
+              ramMb: num(row.ram_mb),
+              vcpu: num(row.vcpu),
+              diskGb: num(row.disk_gb),
+              temporary: row.lifecycle === "run_managed",
+            },
+          ]
         : [],
     );
   }
@@ -156,6 +233,153 @@ export class UnoClient {
 
   async sleep(id: number, signal?: AbortSignal): Promise<void> {
     await this.request("POST", `/api/v1/boxes/${id}/sleep`, {}, signal);
+  }
+
+  async reboot(id: number, signal?: AbortSignal): Promise<void> {
+    await this.request("POST", `/api/v1/boxes/${id}/reboot`, {}, signal);
+  }
+
+  /** A server inside the plan. Uno refuses what does not fit, nothing is bought. */
+  async createComputer(request: {
+    name: string;
+    ramMb: number;
+    vcpu: number;
+    diskGb: number;
+  }): Promise<void> {
+    await this.request("POST", "/api/v1/work/servers", {
+      name: request.name,
+      ram_mb: request.ramMb,
+      vcpu: request.vcpu,
+      disk_gb: request.diskGb,
+      comment: "Created from bb",
+    });
+  }
+
+  async account(): Promise<UnoAccount> {
+    const body = await this.request("GET", "/api/v1/account/status");
+    const plan = record(body.plan);
+    const quotas = record(body.quotas);
+    const fallback = `${this.base}/billing?tab=plan`;
+    return {
+      plan:
+        text(plan.slug) === ""
+          ? null
+          : {
+              name: text(plan.name) || text(plan.slug),
+              status: text(plan.status),
+              priceUsd: num(plan.price_usd),
+            },
+      renewal: text(record(body.renewal).text) || null,
+      memory: quota(quotas.memory_mb),
+      disk: quota(quotas.disk_gb),
+      needs: list(body.needs_you).flatMap((need) => {
+        const url = safeUrl(need.url, this.base);
+        return text(need.say) === "" || url === null
+          ? []
+          : [{ text: text(need.say), url }];
+      }),
+      manageUrl: safeUrl(body.manage_url, this.base) ?? fallback,
+    };
+  }
+
+  /** What an account without a plan can pay for. */
+  async offers(): Promise<UnoOffers> {
+    const body = await this.request("GET", "/api/v1/agent/next");
+    const needs = record(record(body.whats_next).needs_a_computer);
+    const trial = record(needs.card_trial);
+    const plans = list(needs.plans);
+    // Claude Code or Codex plus bb's daemon need more than Small's 1 GB.
+    const plus = plans.find((plan) => plan.slug === "plus");
+    return {
+      offers: plans.flatMap((plan) => {
+        const url = safeUrl(plan.checkout_url, this.base);
+        return url === null
+          ? []
+          : [{ text: `${text(plan.name)}, $${num(plan.price_usd)}/mo + VAT`, url }];
+      }),
+      trial:
+        text(trial.plan) === ""
+          ? null
+          : {
+              slug: plus === undefined ? text(trial.plan) : "plus",
+              name:
+                plus === undefined
+                  ? text(trial.plan_name) || text(trial.plan)
+                  : text(plus.name),
+              days: num(trial.days),
+              thenUsd:
+                plus === undefined
+                  ? num(trial.then_usd_per_month)
+                  : num(plus.price_usd),
+            },
+    };
+  }
+
+  /** A Stripe page: the card and the consent are the person's, on that page. */
+  async trialLink(plan: string): Promise<string> {
+    const body = await this.request("POST", "/api/v1/agent/card-link", { plan });
+    const url = safeUrl(body.url, this.base);
+    if (url === null) throw new UnoApiError(502, "NO_LINK", "Uno did not return a link");
+    return url;
+  }
+
+  /** Any call the agent makes. Spark has its own host and a token only for it. */
+  async call(
+    method: string,
+    path: string,
+    body: unknown,
+    code: string | undefined,
+    signal: AbortSignal,
+  ): Promise<unknown> {
+    if (!path.startsWith("/v1/apps"))
+      return this.request(method, path, body, signal);
+    const token = text((await this.request("POST", "/api/v1/spark/token", {}, signal)).token);
+    if (token === "") throw new UnoApiError(502, "NO_SPARK", "Spark is not available");
+    const response = await this.fetchFn(`${SPARK_BASE}${path}`, {
+      method,
+      headers: {
+        authorization: `Bearer ${token}`,
+        ...(code === undefined
+          ? body === undefined
+            ? {}
+            : { "content-type": "application/json" }
+          : { "content-type": "text/plain" }),
+      },
+      ...(code !== undefined
+        ? { body: code }
+        : body !== undefined
+          ? { body: JSON.stringify(body) }
+          : {}),
+      signal,
+    });
+    const parsed = await parse(response);
+    if (!response.ok) throw errorOf(response.status, parsed);
+    return parsed;
+  }
+
+  async guide(signal: AbortSignal): Promise<string> {
+    const response = await this.fetchFn(`${this.base}/llms.txt`, { signal });
+    if (!response.ok) throw new UnoApiError(response.status, "NO_GUIDE", "Could not read the guide");
+    return response.text();
+  }
+
+  async publish(
+    zip: Uint8Array,
+    slug: string | undefined,
+    signal: AbortSignal,
+  ): Promise<unknown> {
+    const form = new FormData();
+    form.append("file", new Blob([Uint8Array.from(zip)]), "site.zip");
+    if (slug !== undefined) form.append("slug", slug);
+    const response = await this.fetchFn(`${this.base}/api/v1/deploy`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${this.apiKey ?? ""}` },
+      body: form,
+      signal,
+    });
+    const parsed = await parse(response);
+    if (!response.ok) throw errorOf(response.status, parsed);
+    return parsed;
   }
 
   async run(
