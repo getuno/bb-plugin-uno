@@ -1,19 +1,34 @@
 {
   "name": "bb-plugin-uno",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
-  "description": "Run your bb threads on your own Uno cloud computer.",
+  "description": "Run your bb threads on your own Uno cloud computer. It wakes when you send a message.",
   "license": "MIT",
-  "keywords": ["bb-plugin"],
+  "keywords": [
+    "bb-plugin",
+    "uno",
+    "cloud-computer",
+    "remote-machine",
+    "vm",
+    "claude-code",
+    "codex"
+  ],
   "engines": {
     "bbPluginSdk": ">=0.6.0 <1"
   },
   "bb": {
-    "name": "Uno Computer [Early access]",
-    "description": "Run your bb threads on your own Uno cloud computer.",
-    "branding": { "icon": "Cloud" },
+    "name": "Uno Computer",
+    "description": "Run your bb threads on your own Uno cloud computer. It wakes when you send a message.",
+    "branding": {
+      "icon": "Cloud"
+    },
     "server": "./server.ts",
-    "skills": ["skills"]
+    "skills": [
+      "skills"
+    ]
+  },
+  "bbMarketplace": {
+    "category": "cloud-and-remote"
   },
   "scripts": {
     "test": "vitest run",
@@ -23,7 +38,7 @@
     "zod": "^4.3.6"
   },
   "devDependencies": {
-    "@get-bb/plugin-sdk": "0.6.105",
+    "@get-bb/plugin-sdk": "0.6.157",
     "@types/node": "^22.0.0",
     "typescript": "^5.9.0",
     "vitest": "^4.1.1"

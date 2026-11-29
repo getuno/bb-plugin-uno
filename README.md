@@ -35,7 +35,7 @@ Without a code, `bb uno connect` prints a link to approve. Run it again after yo
 - **The plugin can't create or delete computers.** Create them in the Uno console.
 - **The Uno key lasts 90 days.** It is stored in bb as a secret setting. After that, connect again.
 
-bb plugins run with full trust, so read the code before you install it: it is under 700 lines.
+bb plugins run with full trust, so read the code before you install it: it is under 800 lines.
 
 ## Develop
 
