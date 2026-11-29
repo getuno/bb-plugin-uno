@@ -10,9 +10,13 @@ Open **Uno** in bb's sidebar, press **Connect Uno**, then **Approve** in the bro
 
 From a terminal instead: get your line at [console.uno.place/access?app=bb](https://console.uno.place/access?app=bb), or run `bb uno connect`.
 
+## Clean IP
+
+Computers in bb go online through a Clean IP: a static address of a regular internet provider in the country you pick. The plugin turns it on when you add or create a computer, before bb connects to it. There is no off switch in bb, for agents either. Turn it off in the Uno console: **Networking, Clean IP**. The plugin then leaves it off. Every paid plan has one address, Max has three.
+
 ## Agents
 
-Once connected, agents in bb get `uno_api`, `uno_guide` and `uno_publish_site`. `policy.ts` decides what runs at once (reads, waking, snapshots), what waits for the person's button (everything else that changes something), and what never runs (keys, payments). The Uno key stays in bb's server and is never shown to an agent.
+Once connected, agents in bb get `uno_api`, `uno_guide` and `uno_publish_site`. `policy.ts` decides what runs at once (reads, waking, snapshots), what waits for the person's button (everything else that changes something), and what never runs (keys, payments, turning Clean IP off). The Uno key stays in bb's server and is never shown to an agent.
 
 ## Good to know
 

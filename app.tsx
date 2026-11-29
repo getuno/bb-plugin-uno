@@ -13,7 +13,7 @@ import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 import { CHANNEL } from "./channel";
 import type { rpcContract } from "./contract";
-import type { ComputerView, Overview } from "./contract";
+import type { CleanIpView, ComputerView, Overview } from "./contract";
 
 const SETTLED_POLL_MS = 20_000;
 const MOVING_POLL_MS = 3_000;
@@ -51,12 +51,14 @@ const SIGN_IN = {
 const ASKS = [
   { label: "Put this project online", prompt: "Put this project online on Uno. First tell me which way fits: a site, Spark or a server." },
   { label: "Make a Telegram bot", prompt: "Make a Telegram bot and run it on Uno Spark. Ask me what it should do." },
+  { label: "Read a site that blocks bots", prompt: "Read this page from my Uno computer, through its Clean IP, and tell me what it says: " },
   { label: "What uses my plan?", prompt: "Look at my Uno plan and computers and tell me what uses memory and disk." },
 ];
 
 const isOn = (computer: ComputerView) => computer.status === "running";
 const isMoving = (computer: ComputerView) =>
-  computer.machine?.phase === "creating" || STATUS[computer.status]?.endsWith("ing") === true;
+  computer.machine?.phase === "creating" ||
+  computer.cleanIp?.state === "ordering" || STATUS[computer.status]?.endsWith("ing") === true;
 
 function useUno() {
   const rpc = useRpc<typeof rpcContract>();
@@ -81,6 +83,7 @@ function useUno() {
     overview !== null &&
     (overview.approveUrl !== null ||
       overview.bbSignIn !== null ||
+      overview.cleanIp?.addresses.some((address) => address.movingTo !== null) === true ||
       overview.computers.some(isMoving));
   useEffect(() => {
     const timer = setInterval(refresh, moving ? MOVING_POLL_MS : SETTLED_POLL_MS);
@@ -151,6 +154,7 @@ function Connect({ uno, overview }: { uno: Uno; overview: Overview }) {
       <ul className="space-y-1.5 text-sm text-foreground">
         {[
           "Threads use the computer's memory and disk, not your laptop's.",
+          "They go online through Clean IP: sites see a regular internet provider.",
           "Create, wake and restart computers on this page.",
           "Ask an agent to put a site or a bot online. Important steps wait for your button.",
         ].map((line) => (
@@ -315,7 +319,271 @@ function SignInToBb({ uno, computer }: { uno: Uno; computer: ComputerView }) {
   );
 }
 
-function Computer({ uno, computer }: { uno: Uno; computer: ComputerView }) {
+function CountrySelect({
+  label,
+  value,
+  countries,
+  disabled,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  countries: { code: string; name: string }[];
+  disabled?: boolean;
+  onChange: (code: string) => void;
+}) {
+  return (
+    <select
+      className={FIELD}
+      aria-label={label}
+      value={value}
+      disabled={disabled}
+      onChange={(event) => onChange(event.target.value)}
+    >
+      {countries.map((country) => (
+        <option key={country.code} value={country.code}>
+          {country.name}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+const ADDRESS_STATE: Record<string, string> = {
+  on: "",
+  ordering: "Setting up",
+  down: "Does not answer",
+};
+
+function Address({
+  uno,
+  address,
+  countries,
+}: {
+  uno: Uno;
+  address: CleanIpView["addresses"][number];
+  countries: CleanIpView["countries"];
+}) {
+  const [moving, setMoving] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const others = countries.some((country) => country.code === address.country)
+    ? countries
+    : [{ code: address.country, name: address.countryName }, ...countries];
+  const [country, setCountry] = useState(address.country);
+  const move = async () => {
+    setBusy(true);
+    try {
+      await uno.rpc.call("moveAddress", { addressId: address.id, country });
+      setMoving(false);
+      uno.refresh();
+    } catch (error) {
+      toast.error("The address was not changed", { description: errorText(error) });
+    } finally {
+      setBusy(false);
+    }
+  };
+  const state = ADDRESS_STATE[address.state] ?? "";
+  const facts = [
+    ...(state === "" ? [] : [state]),
+    ...(address.place === "" ? [] : [address.place]),
+    address.computers.length === 0 ? "No computer uses it" : address.computers.join(", "),
+  ];
+  return (
+    <li className="space-y-2 py-3 first:pt-0 last:pb-0">
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+        <div className="min-w-0">
+          <p className="text-sm">
+            {address.countryName}
+            {address.ip === "" ? null : (
+              <span className="ml-2 font-mono text-xs text-muted-foreground">{address.ip}</span>
+            )}
+          </p>
+          <Muted>{facts.join(" · ")}</Muted>
+        </div>
+        {address.movingTo !== null ? (
+          <Muted>Moving to {address.movingTo}. The old address works until then.</Muted>
+        ) : moving || address.state === "ordering" ? null : address.changeAllowed ? (
+          <Button size="sm" variant="outline" onClick={() => setMoving(true)}>
+            Change address
+          </Button>
+        ) : address.nextChangeAt === null ? null : (
+          <Muted>Next change: {new Date(address.nextChangeAt).toLocaleDateString()}</Muted>
+        )}
+      </div>
+      {moving ? (
+        <div className="flex flex-wrap items-center gap-2" role="alertdialog" aria-label="Change address">
+          <CountrySelect
+            label="New country"
+            value={country}
+            countries={others}
+            disabled={busy}
+            onChange={setCountry}
+          />
+          <Button size="sm" disabled={busy} onClick={() => void move()}>
+            {country === address.country ? "Get a new IP" : "Move here"}
+          </Button>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={() => setMoving(false)}>
+            Cancel
+          </Button>
+          <span className="text-xs text-foreground">
+            Its computers move too. Next change in 30 days.
+          </span>
+        </div>
+      ) : address.changeFailed && address.movingTo === null ? (
+        <p role="alert" className="text-xs text-destructive">
+          The last change did not go through. The old address works.
+        </p>
+      ) : null}
+    </li>
+  );
+}
+
+function CleanIp({ uno, cleanIp }: { uno: Uno; cleanIp: CleanIpView }) {
+  const navigate = useBbNavigate();
+  const { problem } = cleanIp;
+  const problemUrl = problem?.url ?? null;
+  const pick = async (country: string) => {
+    try {
+      await uno.rpc.call("cleanIpCountry", { country });
+      uno.refresh();
+    } catch (error) {
+      toast.error("The country was not saved", { description: errorText(error) });
+    }
+  };
+  return (
+    <Card className="space-y-3">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0 space-y-1">
+          <p className="text-sm font-medium">Clean IP</p>
+          <Muted>
+            {problem === null
+              ? "On for every computer you add: sites see a regular internet provider and block it less."
+              : problem.text}
+          </Muted>
+        </div>
+        {problem === null ? (
+          <Button size="sm" variant="ghost" onClick={() => navigate.openUrl(cleanIp.networkUrl)}>
+            Network settings
+          </Button>
+        ) : problemUrl === null ? null : (
+          <Button size="sm" variant="outline" onClick={() => navigate.openUrl(problemUrl)}>
+            See plans
+          </Button>
+        )}
+      </div>
+      {cleanIp.addresses.length === 0 ? null : (
+        <ul className="divide-y divide-border">
+          {cleanIp.addresses.map((address) => (
+            <Address key={address.id} uno={uno} address={address} countries={cleanIp.countries} />
+          ))}
+        </ul>
+      )}
+      {problem !== null || cleanIp.country === null ? null : (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {cleanIp.choices.length > 1 ? (
+            <div className="flex items-center gap-2">
+              <Muted>New computers go online from</Muted>
+              <CountrySelect
+                label="Country for new computers"
+                value={cleanIp.country}
+                countries={cleanIp.choices}
+                onChange={(country) => void pick(country)}
+              />
+            </div>
+          ) : (
+            <Muted>
+              New computers go online from {cleanIp.choices[0]?.name ?? cleanIp.country}.
+            </Muted>
+          )}
+          {cleanIp.included === 0 ? null : cleanIp.held < cleanIp.included || cleanIp.extraUsd === null ? (
+            <Muted>
+              {cleanIp.held} of {cleanIp.included} {cleanIp.included === 1 ? "address" : "addresses"}
+            </Muted>
+          ) : (
+            <Button size="sm" variant="ghost" onClick={() => navigate.openUrl(cleanIp.networkUrl)}>
+              One more address, ${cleanIp.extraUsd}/mo
+            </Button>
+          )}
+        </div>
+      )}
+    </Card>
+  );
+}
+
+function Route({
+  uno,
+  overview,
+  computer,
+}: {
+  uno: Uno;
+  overview: Overview;
+  computer: ComputerView;
+}) {
+  const navigate = useBbNavigate();
+  const [busy, setBusy] = useState(false);
+  const { cleanIp } = computer;
+  const account = overview.cleanIp;
+  if (cleanIp === null || account === null) return null;
+  // Without a plan that has it, the Clean IP card says so once for all of them.
+  if (cleanIp.state === "unavailable" && account.problem !== null) return null;
+  const turnOn = async (country: string) => {
+    setBusy(true);
+    try {
+      await uno.rpc.call("cleanIpOn", { computerId: computer.id, country });
+      uno.refresh();
+    } catch (error) {
+      toast.error("Clean IP is not on", { description: errorText(error) });
+    } finally {
+      setBusy(false);
+    }
+  };
+  const country = account.country;
+  if (cleanIp.state === "on")
+    return (
+      <Muted>
+        Clean IP, {cleanIp.countryName}
+        {cleanIp.ip === "" ? null : <span className="ml-1.5 font-mono">{cleanIp.ip}</span>}
+      </Muted>
+    );
+  if (cleanIp.state === "ordering")
+    return (
+      <p role="status" className="text-xs leading-snug text-muted-foreground">
+        Setting up Clean IP in {cleanIp.countryName}. {cleanIp.text}
+      </p>
+    );
+  // Adding it turns Clean IP on: one button, not two.
+  if (cleanIp.state === "off" && computer.machine === null && cleanIp.willTurnOn)
+    return <Muted>Clean IP turns on when you add it.</Muted>;
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+      <span
+        role={cleanIp.state === "down" ? "alert" : undefined}
+        className={cn("text-xs", cleanIp.state === "down" ? "text-destructive" : "text-foreground")}
+      >
+        {cleanIp.text}
+      </span>
+      {cleanIp.state === "down" ? (
+        <Button size="sm" variant="outline" onClick={() => navigate.openUrl(account.networkUrl)}>
+          Network settings
+        </Button>
+      ) : cleanIp.state === "off" && country !== null ? (
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => void turnOn(country)}>
+          {busy ? "Turning on…" : "Turn on Clean IP"}
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
+function Computer({
+  uno,
+  overview,
+  computer,
+}: {
+  uno: Uno;
+  overview: Overview;
+  computer: ComputerView;
+}) {
   const navigate = useBbNavigate();
   const sdk = useSdk();
   const [confirming, setConfirming] = useState<"sleep" | "reboot" | null>(null);
@@ -410,6 +678,7 @@ function Computer({ uno, computer }: { uno: Uno; computer: ComputerView }) {
           ) : null}
         </div>
       </div>
+      <Route uno={uno} overview={overview} computer={computer} />
       {machine !== null && inBb && !computer.used ? (
         <div className="flex flex-wrap items-center gap-2">
           <Muted>Sign in once, so agents can work here:</Muted>
@@ -552,6 +821,7 @@ function UnoView() {
           {overview.error}
         </p>
       )}
+      {overview.cleanIp === null ? null : <CleanIp uno={uno} cleanIp={overview.cleanIp} />}
       <Card className="space-y-3">
         <div className="flex items-center justify-between gap-3">
           <p className="text-sm font-medium">Computers</p>
@@ -566,7 +836,7 @@ function UnoView() {
         ) : (
           <ul className="divide-y divide-border">
             {overview.computers.map((computer) => (
-              <Computer key={computer.id} uno={uno} computer={computer} />
+              <Computer key={computer.id} uno={uno} overview={overview} computer={computer} />
             ))}
           </ul>
         )}

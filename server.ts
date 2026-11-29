@@ -11,6 +11,15 @@ import { registerTools } from "./tools.js";
 import { Connection, connectError } from "./connection.js";
 import { CHANNEL } from "./channel.js";
 import { rpcContract, type ComputerView } from "./contract.js";
+import {
+  choices,
+  defaultCountry,
+  ensureCleanIp,
+  exitError,
+  unavailable,
+  type CleanIpDeps,
+  type ExitStatus,
+} from "./clean-ip.js";
 import { uninstallScript, unoExecutor } from "./executor.js";
 import {
   DEFAULT_API_BASE,
@@ -24,6 +33,9 @@ const PROVIDER_ID = "uno";
 const PENDING_DEVICE_KEY = "pending-device-code";
 const BB_SIGN_IN_POLL_MS = 2_000;
 const USED_HOSTS_KEY = "used-hosts";
+const CLEAN_IP_ON_KEY = "clean-ip-on";
+const CLEAN_IP_COUNTRY_KEY = "clean-ip-country";
+const EXIT_CACHE_MS = 60_000;
 const CONNECT_DEADLINE_MS = 5 * 60_000;
 const CONNECT_POLL_MS = 2_000;
 const BUSY_WINDOW_MS = 4 * 60_000;
@@ -90,6 +102,40 @@ function usable(computers: UnoComputer[]): UnoComputer[] {
   );
 }
 
+const LIVE_STATES = ["on", "ordering", "down", "off", "unavailable"] as const;
+
+export function cleanIpOf(
+  exit: ExitStatus,
+  computerId: number,
+  wasOn: number[],
+): ComputerView["cleanIp"] {
+  const row = exit.computers.find((item) => item.id === computerId);
+  const state = LIVE_STATES.find((item) => item === row?.state);
+  if (row === undefined || state === undefined) return null;
+  const { countryName, ip } = row;
+  if (state === "unavailable" || (state === "off" && !exit.available))
+    return { state: "unavailable", countryName, ip, text: unavailable(row.reason || exit.reason).text, willTurnOn: false };
+  const texts = {
+    on: "",
+    ordering: row.late
+      ? "Taking longer than usual, Uno keeps trying."
+      : "Usually under a minute.",
+    down: row.offline
+      ? "The address does not answer, so this computer is offline. It comes back by itself."
+      : "The address does not answer. Until it does, sites see a datacenter address.",
+    off: wasOn.includes(computerId)
+      ? "Turned off in the Uno console. Sites see a datacenter address and block it more."
+      : "Sites see a datacenter address and block it more.",
+  };
+  return {
+    state,
+    countryName,
+    ip,
+    text: texts[state],
+    willTurnOn: state === "off" && !wasOn.includes(computerId),
+  };
+}
+
 export default async function plugin(bb: BbPluginApi): Promise<void> {
   const settings = bb.settings.define({
     apiKey: { type: "string", label: "Uno key", secret: true },
@@ -130,6 +176,42 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         hint: `Add --computer <id>:\n${computers.map(describe).join("\n")}`,
       });
     return only;
+  }
+
+  // Clean IP: on by itself for every computer, off only in the Uno console.
+  async function rememberOn(ids: number[]): Promise<void> {
+    const known = (await bb.storage.kv.get<number[]>(CLEAN_IP_ON_KEY)) ?? [];
+    const fresh = ids.filter((id) => !known.includes(id));
+    if (fresh.length > 0)
+      await bb.storage.kv.set(CLEAN_IP_ON_KEY, [...known, ...fresh].slice(-200));
+  }
+
+  function cleanIpDeps(uno: UnoClient): CleanIpDeps {
+    return {
+      status: (signal) => uno.exitIp(signal),
+      turnOn: (id, country, signal) => uno.turnOnExitIp(id, country, signal),
+      wanted: () => bb.storage.kv.get<string>(CLEAN_IP_COUNTRY_KEY),
+      wasOn: async () => (await bb.storage.kv.get<number[]>(CLEAN_IP_ON_KEY)) ?? [],
+      rememberOn: (id) => rememberOn([id]),
+      pause: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    };
+  }
+
+  /** A computer that was just created: its address is ordered, nobody waits for it. */
+  async function coverNewComputer(uno: UnoClient, computerId: number): Promise<string> {
+    try {
+      return (await ensureCleanIp(cleanIpDeps(uno), computerId)).text;
+    } catch (error) {
+      bb.log.warn(`Clean IP for computer ${computerId}: ${message(error)}`);
+      return `Clean IP is not on: ${exitError(error)}`;
+    }
+  }
+
+  let exitCache: { status: ExitStatus; at: number } | null = null;
+  async function exitStatus(uno: UnoClient): Promise<ExitStatus> {
+    if (exitCache === null || Date.now() - exitCache.at > EXIT_CACHE_MS)
+      exitCache = { status: await uno.exitIp(), at: Date.now() };
+    return exitCache.status;
   }
 
   async function connectedHosts() {
@@ -182,6 +264,15 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         await checkpoint(resource);
         report.step("Waking the computer");
         await uno.wake(computer.id, signal);
+        // Before bb's daemon connects: the route does not change under it later.
+        report.step("Turning on Clean IP");
+        try {
+          const { text } = await ensureCleanIp(cleanIpDeps(uno), computer.id, { wait: true, signal });
+          report.log(`${text}\n`);
+        } catch (error) {
+          signal.throwIfAborted();
+          report.log(`Clean IP is not on yet: ${exitError(error)}\n`);
+        }
         await bb.experimental_machines.bootstrap({
           key,
           executor: unoExecutor(uno, computer.id),
@@ -354,7 +445,28 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   }
 
   connected = Boolean((await settings.get()).apiKey);
-  registerTools(bb, { client, isConnected: () => connected, onChange: changed });
+  registerTools(bb, {
+    client,
+    isConnected: () => connected,
+    onChange: changed,
+    async onCreated(computerId) {
+      const said = await coverNewComputer(await client(), computerId);
+      changed();
+      return `Clean IP: ${said}. Tell the person.`;
+    },
+    async cleanCountry() {
+      const status = await exitStatus(await client()).catch(() => null);
+      return status === null || !status.enabled || !status.available
+        ? null
+        : defaultCountry(status, await bb.storage.kv.get<string>(CLEAN_IP_COUNTRY_KEY));
+    },
+    async routeNote(computerId) {
+      const status = await exitStatus(await client()).catch(() => null);
+      const row = status?.computers.find((item) => item.id === computerId);
+      if (status === null || !status.enabled || row?.state !== "off" || !status.available) return null;
+      return "Note: this computer goes online from a datacenter address, sites block it more. Suggest Turn on next to Clean IP on the Uno page.";
+    },
+  });
 
   // bb's bundled account plugin: the same sign-in its own settings page starts.
   let bbSignIn: { url: string; code: string; computerId: number } | null = null;
@@ -425,6 +537,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         bbSignIn,
         plan: null,
         manageUrl: `${apiBase}/billing?tab=plan`,
+        cleanIp: null,
         needs: [],
         offers: [],
         trial: null,
@@ -433,11 +546,24 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       if (!connected) return empty;
       const uno = await client();
       try {
-        const [account, computers, hosts] = await Promise.all([
+        const [account, computers, hosts, exit, wantedCountry] = await Promise.all([
           uno.account(),
           uno.computers(),
           connectedHosts(),
+          uno.exitIp().catch(() => null),
+          bb.storage.kv.get<string>(CLEAN_IP_COUNTRY_KEY),
         ]);
+        if (exit !== null) {
+          exitCache = { status: exit, at: Date.now() };
+          await rememberOn(
+            exit.computers
+              .filter((item) => item.state === "on" || item.state === "ordering")
+              .map((item) => item.id),
+          );
+        }
+        const page = { plans: "/billing?tab=plan", billing: "/billing" };
+        const whyNot = exit === null || exit.available ? null : unavailable(exit.reason);
+        const wasOn = (await bb.storage.kv.get<number[]>(CLEAN_IP_ON_KEY)) ?? [];
         const live = usable(computers);
         const usedHosts = (await bb.storage.kv.get<string[]>(USED_HOSTS_KEY)) ?? [];
         const offers =
@@ -464,6 +590,29 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
           manageUrl: account.manageUrl,
           needs: account.needs,
           ...offers,
+          cleanIp:
+            exit === null || !exit.enabled
+              ? null
+              : {
+                  available: exit.available,
+                  problem:
+                    whyNot === null
+                      ? null
+                      : {
+                          text: whyNot.text,
+                          url: whyNot.page === null ? null : `${apiBase}${page[whyNot.page]}`,
+                        },
+                  networkUrl: `${apiBase}/networking#clean-ip`,
+                  included: exit.included,
+                  held: exit.held,
+                  extraUsd: exit.extraUsd,
+                  country: defaultCountry(exit, wantedCountry),
+                  choices: choices(exit),
+                  countries: exit.countries
+                    .filter((country) => country.available)
+                    .map(({ code, name }) => ({ code, name })),
+                  addresses: exit.addresses,
+                },
           computers: live.map((computer) => {
             const host = machines.get(computer.id);
             const at = host === undefined ? undefined : lastBusy.get(host.id);
@@ -486,7 +635,10 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
                     },
               used: host !== undefined && usedHosts.includes(host.id),
               busy: at !== undefined && Date.now() - at < BUSY_WINDOW_MS,
-              error: addErrors.get(computer.id) ?? null,
+              // Added another way since then: the old error is not true any more.
+              error:
+                host?.lifecycle.phase === "active" ? null : (addErrors.get(computer.id) ?? null),
+              cleanIp: exit === null || !exit.enabled ? null : cleanIpOf(exit, computer.id, wasOn),
             };
           }),
         };
@@ -525,7 +677,46 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       return { ok: true as const };
     },
     async trialLink({ plan }) {
-      return { url: await (await client()).trialLink(plan) };
+      const uno = await client();
+      const status = await uno.exitIp().catch(() => null);
+      const country =
+        status === null
+          ? null
+          : defaultCountry(status, await bb.storage.kv.get<string>(CLEAN_IP_COUNTRY_KEY));
+      const url = await uno.trialLink(plan, country).catch((error: unknown) => {
+        // The trial matters more than its country.
+        if (country !== null && error instanceof UnoApiError) return uno.trialLink(plan, null);
+        throw error;
+      });
+      return { url };
+    },
+    async cleanIpOn({ computerId, country }) {
+      const uno = await client();
+      await pick(uno, computerId);
+      const { result, text } = await ensureCleanIp(cleanIpDeps(uno), computerId, {
+        press: true,
+        country,
+      }).catch((error: unknown) => {
+        throw new Error(exitError(error));
+      });
+      changed();
+      if (result === "unavailable") throw new Error(text);
+      return { ok: true as const };
+    },
+    async cleanIpCountry({ country }) {
+      const options = choices(await (await client()).exitIp());
+      if (!options.some((option) => option.code === country))
+        throw new Error("Pick a country from the list.");
+      await bb.storage.kv.set(CLEAN_IP_COUNTRY_KEY, country);
+      changed();
+      return { ok: true as const };
+    },
+    async moveAddress({ addressId, country }) {
+      await (await client()).replaceExitAddress(addressId, country).catch((error: unknown) => {
+        throw new Error(exitError(error));
+      });
+      changed();
+      return { ok: true as const };
     },
     async bbSignIn({ computerId }) {
       return { url: await startBbSignIn(computerId) };
@@ -544,12 +735,14 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       return { ok: true as const };
     },
     async create({ name, ramMb, diskGb }) {
-      await (await client()).createComputer({
+      const uno = await client();
+      const id = await uno.createComputer({
         name,
         ramMb,
         vcpu: ramMb >= 4096 ? 2 : 1,
         diskGb,
       });
+      if (id !== null) void coverNewComputer(uno, id).then(changed);
       changed();
       return { ok: true as const };
     },

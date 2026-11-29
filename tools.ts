@@ -1,8 +1,8 @@
 import type { BbPluginApi, PluginAgentToolContext } from "@get-bb/plugin-sdk";
 import { zipSync } from "fflate";
 import { z } from "zod";
-import { judge, normalizePath, redact, type Verdict } from "./policy.js";
-import { UnoApiError, type UnoClient } from "./uno-client.js";
+import { judge, normalizePath, redact, takesExitIp, type Verdict } from "./policy.js";
+import { createdId, UnoApiError, type UnoClient } from "./uno-client.js";
 
 export const APPROVAL_RENDERER = "approve";
 const APPROVAL_TIMEOUT_MS = 60 * 60_000;
@@ -55,6 +55,12 @@ export function registerTools(
     client(): Promise<UnoClient>;
     isConnected(): boolean;
     onChange(): void;
+    /** Clean IP for a computer the agent just created. Null: nothing to say. */
+    onCreated(computerId: number): Promise<string | null>;
+    /** The country a new machine goes online from, when Clean IP is there. */
+    cleanCountry(): Promise<string | null>;
+    /** Said after a command on a computer that is not behind Clean IP. */
+    routeNote(computerId: number): Promise<string | null>;
   },
 ): void {
   const { client } = deps;
@@ -126,9 +132,9 @@ export function registerTools(
   bb.agents.registerTool({
     name: "uno_api",
     description:
-      "Call the person's Uno account: computers, commands on them, sites, Spark apps, databases, snapshots, secrets, plan and usage. Reads run at once; anything that changes or deletes shows the person a button first.",
+      "Call the person's Uno account: computers, commands on them, Clean IP, sites, Spark apps, databases, snapshots, secrets, plan and usage. Reads run at once; anything that changes or deletes shows the person a button first.",
     instructions:
-      "Uno is the person's cloud. Find the endpoint with uno_guide before guessing it. Paths start with /api/v1/ (Uno) or /v1/apps (Spark). You never need an Uno key and must not ask for one. You cannot pay: for a plan or a card give the person the link Uno returns. Say in `why` what the person gets, they see it above the button.",
+      "Uno is the person's cloud. Find the endpoint with uno_guide before guessing it. Paths start with /api/v1/ (Uno) or /v1/apps (Spark). You never need an Uno key and must not ask for one. Clean IP is the way online: the plugin turns it on for every computer, so tell the person which country their computer, bot or agent goes online from. Give a machine or a Spark app that reads other sites `exit_ip` with a country. You cannot turn Clean IP off and must not route around it: only the person can, in the Uno console, Networking. You cannot pay: for a plan or a card give the person the link Uno returns. Say in `why` what the person gets, they see it above the button.",
     presentation: { label: { pending: "Calling Uno", completed: "Called Uno" } },
     parameters: z.object({
       method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]),
@@ -145,15 +151,21 @@ export function registerTools(
       const normalized = normalizePath(path);
       if (normalized === null)
         return reply("This path is not allowed. Use /api/v1/… or /v1/apps….", true);
-      const verdict = judge(method, normalized);
+      const verdict = judge(method, normalized, body);
       if (verdict.kind === "deny") return reply(verdict.reason, true);
       try {
         const uno = await client();
+        // Before the button, so the person sees the country in the request.
+        let sent = body;
+        if (takesExitIp(method, normalized) && !("exit_ip" in (body ?? {})) && !("exit_ip_country" in (body ?? {}))) {
+          const country = await deps.cleanCountry();
+          if (country !== null) sent = { ...body, exit_ip: country };
+        }
         if (verdict.kind === "ask") {
-          const shown = redact(body, normalized.startsWith("/api/v1/secrets"));
+          const shown = redact(sent, normalized.startsWith("/api/v1/secrets"));
           const detail = [
             `${method} ${normalized}`,
-            ...(body === undefined ? [] : [JSON.stringify(shown, null, 2)]),
+            ...(sent === undefined ? [] : [JSON.stringify(shown, null, 2)]),
             ...(code === undefined ? [] : [code]),
           ].join("\n\n");
           if (!(await allowed(context, uno, verdict, why, detail))) return declined();
@@ -161,12 +173,21 @@ export function registerTools(
         const result = await uno.call(
           method,
           normalized,
-          code === undefined ? body : undefined,
+          code === undefined ? sent : undefined,
           code,
           context.signal,
         );
         if (method !== "GET") deps.onChange();
-        return reply(clip(JSON.stringify(redact(result), null, 1)));
+        const answer = clip(JSON.stringify(redact(result), null, 1));
+        const made =
+          method === "POST" && /^\/api\/v1\/work\/servers\/?$/u.test(normalized) ? createdId(result) : null;
+        const note =
+          made !== null
+            ? await deps.onCreated(made)
+            : verdict.kind === "ask" && verdict.run && verdict.computerId !== null
+              ? await deps.routeNote(verdict.computerId)
+              : null;
+        return reply(note === null ? answer : `${answer}\n\n${note}`);
       } catch (error) {
         if (context.signal.aborted) throw error;
         return reply(failure(error), true);

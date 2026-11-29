@@ -8,6 +8,49 @@ const machineSchema = z.object({
   phase: z.string(),
 });
 
+const computerCleanIpSchema = z.object({
+  state: z.enum(["on", "ordering", "down", "off", "unavailable"]),
+  countryName: z.string(),
+  ip: z.string(),
+  /** The only line of it that is a sentence. */
+  text: z.string(),
+  /** Off, and the person did not turn it off: adding the computer turns it on. */
+  willTurnOn: z.boolean(),
+});
+
+const countrySchema = z.object({ code: z.string(), name: z.string() });
+
+const cleanIpSchema = z.object({
+  available: z.boolean(),
+  /** Why it is not there, and the page that helps. */
+  problem: z.object({ text: z.string(), url: z.string().nullable() }).nullable(),
+  networkUrl: z.string(),
+  included: z.number(),
+  held: z.number(),
+  extraUsd: z.number().nullable(),
+  /** Where a computer goes online from when nothing else is picked. */
+  country: z.string().nullable(),
+  choices: z.array(countrySchema),
+  /** Countries an address can be moved to. */
+  countries: z.array(countrySchema),
+  addresses: z.array(
+    z.object({
+      id: z.number(),
+      country: z.string(),
+      countryName: z.string(),
+      ip: z.string(),
+      place: z.string(),
+      state: z.string(),
+      computers: z.array(z.string()),
+      changeAllowed: z.boolean(),
+      nextChangeAt: z.string().nullable(),
+      movingTo: z.string().nullable(),
+      changeFailed: z.boolean(),
+    }),
+  ),
+});
+export type CleanIpView = z.infer<typeof cleanIpSchema>;
+
 const computerSchema = z.object({
   id: z.number(),
   name: z.string(),
@@ -21,6 +64,7 @@ const computerSchema = z.object({
   /** A bb thread has worked here before: the sign-in is done. */
   used: z.boolean(),
   error: z.object({ text: z.string(), needsBbAccount: z.boolean() }).nullable(),
+  cleanIp: computerCleanIpSchema.nullable(),
 });
 export type ComputerView = z.infer<typeof computerSchema>;
 
@@ -57,6 +101,8 @@ const overviewSchema = z.object({
   /** Plans to pay for, when the account has none. */
   offers: z.array(linkSchema),
   trial: trialSchema.nullable(),
+  /** Null when the account does not have the feature. */
+  cleanIp: cleanIpSchema.nullable(),
   computers: z.array(computerSchema),
 });
 export type Overview = z.infer<typeof overviewSchema>;
@@ -77,6 +123,12 @@ export const rpcContract = defineRpcContract({
   add: { input: computerInput, output: ok },
   power: {
     input: computerInput.extend({ action: z.enum(["wake", "sleep", "reboot"]) }),
+    output: ok,
+  },
+  cleanIpOn: { input: computerInput.extend({ country: z.string().max(4) }), output: ok },
+  cleanIpCountry: { input: z.object({ country: z.string().max(4) }).strict(), output: ok },
+  moveAddress: {
+    input: z.object({ addressId: z.number().int().positive(), country: z.string().max(4) }).strict(),
     output: ok,
   },
   create: {

@@ -23,6 +23,23 @@ Run a command: `POST /api/v1/boxes/<id>/run` with
 `{"script": "...", "shutdown": "keep", "wait_s": 30}`, then
 `GET /api/v1/boxes/<id>/runs/<run_id>?wait_s=30` until it has an `exit_code`.
 
+## Clean IP is the way online
+
+Every Uno computer in bb goes online through a Clean IP, an address of a regular
+internet provider. The plugin turns it on for computers it adds or creates.
+
+- Say it when it matters: "your computer goes online from Germany through Clean IP".
+  `GET /api/v1/exit-ip` has the country, the IP and the state of each computer.
+- Browsing, scraping, sign-ins and forms: do them on a computer with Clean IP, not
+  on the laptop and not from a datacenter address. Off there? Suggest Turn on Clean
+  IP on the Uno page first.
+- A one-off machine or a Spark app that reads other sites: pass `exit_ip` with a
+  country (`POST /api/v1/machines/run`, `PUT /v1/apps/<name>?exit_ip=DE`).
+- Another country: `PUT /api/v1/boxes/<id>/exit-ip` with
+  `{"enabled": true, "country": "FR"}`. Moving an address is once in 30 days.
+- You can't turn it off. If the person wants that, send them to the Uno console,
+  Networking, Clean IP. Webhooks and allowlists see the Clean IP address too.
+
 ## Threads on an Uno computer
 
 An Uno computer is a bb machine. This bb stays the server: if it is off, threads

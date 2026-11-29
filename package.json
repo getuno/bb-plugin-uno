@@ -2,7 +2,7 @@
   "name": "bb-plugin-uno",
   "version": "0.2.0",
   "type": "module",
-  "description": "Run threads on your own cloud computer and put sites and bots online. Agents ask before important steps.",
+  "description": "Run threads on your own cloud computer with a Clean IP. Agents put sites and bots online and ask before important steps.",
   "license": "MIT",
   "keywords": [
     "bb-plugin",
@@ -10,6 +10,7 @@
     "cloud-computer",
     "remote-machine",
     "vm",
+    "clean-ip",
     "hosting",
     "deploy",
     "telegram-bot"
@@ -19,7 +20,7 @@
   },
   "bb": {
     "name": "Uno",
-    "description": "Run threads on your own cloud computer and put sites and bots online. Agents ask before important steps.",
+    "description": "Run threads on your own cloud computer with a Clean IP. Agents put sites and bots online and ask before important steps.",
     "branding": {
       "icon": "Cloud"
     },
@@ -33,6 +34,7 @@
     "category": "cloud-and-remote",
     "screenshots": [
       "./screenshots/uno-page.png",
+      "./screenshots/clean-ip.png",
       "./screenshots/approval.png",
       "./screenshots/connect.png"
     ]

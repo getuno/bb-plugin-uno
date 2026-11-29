@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { judge, normalizePath, redact } from "./policy.js";
+import { judge, normalizePath, redact, takesExitIp } from "./policy.js";
 
 describe("normalizePath", () => {
   it.each([
     "/api/v1/boxes/1/../../tokens",
     "/api/v1/boxes/1%2f..%2ftokens",
+    "/api/v1/toke%6es",
+    "/api/v1/boxes/5/exit%2Dip",
     "/api/v1//tokens",
     "/api/v1/./tokens",
     "//evil.example/api/v1/boxes",
@@ -68,5 +70,37 @@ describe("redact", () => {
   it("hides keys and a secret's value", () => {
     expect(redact({ a: [{ token: "x", name: "n" }] })).toEqual({ a: [{ token: "••••", name: "n" }] });
     expect(redact({ name: "K", value: "v" }, true)).toEqual({ name: "K", value: "••••" });
+  });
+});
+
+describe("Clean IP", () => {
+  it("an agent can't turn it off or route around it", () => {
+    for (const [method, path, body] of [
+      ["PUT", "/api/v1/boxes/5/exit-ip", { enabled: false }],
+      ["PUT", "/api/v1/boxes/5/exit-ip/", { enabled: false, country: "DE" }],
+      ["PUT", "/api/v1/boxes/5/exit-ip?x=1", undefined],
+      ["PUT", "/api/v1/boxes/5/exit-ip", { enabled: "true" }],
+      ["DELETE", "/api/v1/boxes/5/exit-ip", { enabled: true }],
+      ["PUT", "/api/v1/boxes/5/egress-proxy", { proxy_id: 1 }],
+    ] as const)
+      expect(judge(method, path, body).kind).toBe("deny");
+  });
+  it("an agent can't buy addresses", () => {
+    expect(judge("PUT", "/api/v1/exit-ip/extra", { count: 2 }).kind).toBe("deny");
+  });
+  it("turning on and replacing wait for the button", () => {
+    expect(judge("PUT", "/api/v1/boxes/5/exit-ip", { enabled: true, country: "DE" })).toMatchObject({
+      kind: "ask",
+      title: "Change the Clean IP country",
+      computerId: 5,
+    });
+    expect(judge("POST", "/api/v1/exit-ip/addresses/3/replace")).toMatchObject({ kind: "ask", danger: true });
+    expect(judge("GET", "/api/v1/exit-ip").kind).toBe("allow");
+  });
+  it("new machines take a country", () => {
+    expect(takesExitIp("POST", "/api/v1/machines/run")).toBe(true);
+    expect(takesExitIp("POST", "/api/v1/images/4/launch?x=1")).toBe(true);
+    expect(takesExitIp("POST", "/api/v1/boxes/4/run")).toBe(false);
+    expect(takesExitIp("GET", "/api/v1/machines/run")).toBe(false);
   });
 });

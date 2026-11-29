@@ -2,6 +2,8 @@
 // device flow (POST /api/v1/agent/connect): computers, sites, Spark, secrets. It
 // cannot spend money, change the plan or make other keys. It never leaves here.
 
+import { parseExitStatus, type ExitStatus } from "./clean-ip.js";
+
 export const SPARK_BASE = "https://api.spark.uno4.me";
 export const DEFAULT_API_BASE = "https://console.uno.place";
 
@@ -68,21 +70,21 @@ export interface DeviceStart {
 type Fetch = typeof fetch;
 type Json = Record<string, unknown>;
 
-function record(value: unknown): Json {
+export function record(value: unknown): Json {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Json)
     : {};
 }
 
-function list(value: unknown): Json[] {
+export function list(value: unknown): Json[] {
   return Array.isArray(value) ? value.map(record) : [];
 }
 
-function text(value: unknown): string {
+export function text(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-function num(value: unknown): number {
+export function num(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
@@ -98,6 +100,13 @@ export function safeUrl(value: unknown, base: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** The id in an answer that made a computer. */
+export function createdId(body: unknown): number | null {
+  const answer = record(body);
+  const id = num(answer.id) || num(record(answer.box).id) || num(record(answer.server).id);
+  return id > 0 ? id : null;
 }
 
 function quota(value: unknown): UnoQuota | null {
@@ -245,14 +254,29 @@ export class UnoClient {
     ramMb: number;
     vcpu: number;
     diskGb: number;
-  }): Promise<void> {
-    await this.request("POST", "/api/v1/work/servers", {
+  }): Promise<number | null> {
+    const body = await this.request("POST", "/api/v1/work/servers", {
       name: request.name,
       ram_mb: request.ramMb,
       vcpu: request.vcpu,
       disk_gb: request.diskGb,
       comment: "Created from bb",
     });
+    return createdId(body);
+  }
+
+  async exitIp(signal?: AbortSignal): Promise<ExitStatus> {
+    return parseExitStatus(await this.request("GET", "/api/v1/exit-ip", undefined, signal));
+  }
+
+  /** There is no turning off here on purpose: that is the Uno console's. */
+  async turnOnExitIp(id: number, country: string, signal?: AbortSignal): Promise<void> {
+    await this.request("PUT", `/api/v1/boxes/${id}/exit-ip`, { enabled: true, country }, signal);
+  }
+
+  /** Every computer on the address moves with it. Once in 30 days. */
+  async replaceExitAddress(id: number, country: string): Promise<void> {
+    await this.request("POST", `/api/v1/exit-ip/addresses/${id}/replace`, { country });
   }
 
   async account(): Promise<UnoAccount> {
@@ -316,8 +340,11 @@ export class UnoClient {
   }
 
   /** A Stripe page: the card and the consent are the person's, on that page. */
-  async trialLink(plan: string): Promise<string> {
-    const body = await this.request("POST", "/api/v1/agent/card-link", { plan });
+  async trialLink(plan: string, country: string | null): Promise<string> {
+    const body = await this.request("POST", "/api/v1/agent/card-link", {
+      plan,
+      ...(country === null ? {} : { exit_ip: country }),
+    });
     const url = safeUrl(body.url, this.base);
     if (url === null) throw new UnoApiError(502, "NO_LINK", "Uno did not return a link");
     return url;
