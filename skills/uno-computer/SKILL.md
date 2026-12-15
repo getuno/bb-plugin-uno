@@ -48,8 +48,22 @@ on the computer can't be reached and may stop.
 - The person adds one with "Add to bb" on the Uno page. `bb uno status` and
   `bb uno computers` show what there is.
 - `bb thread spawn --project <id> --machine "Uno: <name>" --prompt "..."`.
-- The first thread may stop because Claude or Codex is not signed in there. Run
-  `bb machine provider-cli status "Uno: <name>"` and tell the person to sign in
-  from the Terminal button on the Uno page.
+- The first thread may stop because Claude, Antigravity or Codex is not signed in
+  there. Run `bb machine provider-cli status "Uno: <name>"` and tell the person to
+  sign in from the Terminal / Claude / Antigravity / Codex buttons on the Uno page.
+
+## Local computer execution by default (Windows, macOS & Linux)
+
+When a thread runs on an Uno cloud machine, the AI subscription and Clean IP live
+on the Uno VM while **commands and file edits run on the person's local computer by
+default** (`uno_local_exec`, `uno_local_read`, `uno_local_write`, `uno_local_edit`,
+`uno_local_search`).
+
+- Follow the execution priority injected into the thread instructions (`local-mac`
+  vs `cloud-vm`). The person can switch priority anytime on the **Uno** page, in
+  plugin settings, or with `bb uno mode --set local-mac|cloud-vm`.
+- Check live VM memory load and subscription quotas with `bb uno monitor` or on the
+  **Uno** page. If the VM runs low on RAM, bb displays a red banner above the
+  composer with a link to upgrade via support.
 
 `bb machine remove` only disconnects bb. The computer and its files stay.

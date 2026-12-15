@@ -298,11 +298,8 @@ export function registerTools(
     },
   });
 
-  // No Uno account, no tools: they would only take room in every thread.
-  bb.agents.configure(() => ({
-    tools: deps.isConnected() ? ["uno_api", "uno_guide", "uno_publish_site"] : [],
-    skills: ["uno-computer"],
-  }));
+  // Agent tool selection (combining Uno cloud API tools + local computer tools)
+  // is registered once in server.ts via bb.agents.configure.
 }
 
 function failure(error: unknown): string {

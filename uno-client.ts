@@ -55,6 +55,17 @@ export interface UnoRun {
   stderr: string;
 }
 
+export interface UnoBoxMetrics {
+  ok: boolean;
+  boxId: number;
+  live: boolean;
+  sampledAt: string | null;
+  uptimeS: number;
+  cpu: { usagePct: number; vcpu: number } | null;
+  mem: { usedMb: number; limitMb: number } | null;
+  disk: { usedGb: number; totalGb: number } | null;
+}
+
 export interface UnoRunRequest {
   script: string;
   timeoutS: number;
@@ -436,5 +447,44 @@ export class UnoClient {
       signal,
     );
     return runOf(body);
+  }
+
+  async metrics(id: number, signal?: AbortSignal): Promise<UnoBoxMetrics> {
+    const body = await this.request(
+      "GET",
+      `/api/v1/boxes/${id}/metrics`,
+      undefined,
+      signal,
+    );
+    const cpuRaw = record(body.cpu);
+    const memRaw = record(body.mem);
+    const diskRaw = record(body.disk);
+    const finiteOrNull = (v: unknown): number | null =>
+      typeof v === "number" && Number.isFinite(v) ? v : null;
+    const cpuPct = finiteOrNull(cpuRaw.usage_pct);
+    const cpuVcpu = finiteOrNull(cpuRaw.vcpu);
+    const memUsed = finiteOrNull(memRaw.used_mb);
+    const memLimit = finiteOrNull(memRaw.limit_mb);
+    const diskUsed = finiteOrNull(diskRaw.used_gb);
+    const diskTotal = finiteOrNull(diskRaw.total_gb);
+    return {
+      ok: body.ok !== false,
+      boxId: finiteOrNull(body.box_id) ?? id,
+      live: body.live === true,
+      sampledAt: typeof body.sampled_at === "string" ? body.sampled_at : null,
+      uptimeS: finiteOrNull(body.uptime_s) ?? 0,
+      cpu:
+        cpuPct !== null && cpuVcpu !== null
+          ? { usagePct: cpuPct, vcpu: cpuVcpu }
+          : null,
+      mem:
+        memUsed !== null && memLimit !== null
+          ? { usedMb: memUsed, limitMb: memLimit }
+          : null,
+      disk:
+        diskUsed !== null && diskTotal !== null
+          ? { usedGb: diskUsed, totalGb: diskTotal }
+          : null,
+    };
   }
 }

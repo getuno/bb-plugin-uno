@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { hostname } from "node:os";
+import { homedir, hostname } from "node:os";
 import {
   PluginCliError,
   cliCommand,
@@ -10,7 +10,11 @@ import { z } from "zod";
 import { registerTools } from "./tools.js";
 import { Connection, connectError } from "./connection.js";
 import { CHANNEL } from "./channel.js";
-import { rpcContract, type ComputerView } from "./contract.js";
+import {
+  rpcContract,
+  type ComputerView,
+  type SubscriptionEntry,
+} from "./contract.js";
 import {
   choices,
   defaultCountry,
@@ -20,16 +24,45 @@ import {
   type CleanIpDeps,
   type ExitStatus,
 } from "./clean-ip.js";
-import { uninstallScript, unoExecutor } from "./executor.js";
+import { runScript, uninstallScript, unoExecutor } from "./executor.js";
+import {
+  DEFAULT_EXECUTION_PRIORITY,
+  buildAgentInstructions,
+  editLocalFile,
+  execOnLocalMac,
+  installVmGuardScript,
+  localOsInfo,
+  parseConnectInput,
+  readLocalFile,
+  searchLocalFiles,
+  setVmPriorityScript,
+  uninstallVmGuardScript,
+  writeLocalFile,
+  type ExecutionPriority,
+} from "./local-mac.js";
+import {
+  DEFAULT_RAM_ALERT_PCT,
+  DEFAULT_SUPPORT_URL,
+  FAILURE_WINDOW_MS,
+  SUBSCRIPTION_PROBE_MIN_INTERVAL_MS,
+  evaluateComputerAlert,
+  formatGb,
+  isSuspectedOomError,
+  parseSubscriptionProbe,
+  subscriptionProbeScript,
+  type FailureRecord,
+} from "./monitor.js";
 import {
   DEFAULT_API_BASE,
   UnoApiError,
   UnoClient,
   safeUrl,
+  type UnoBoxMetrics,
   type UnoComputer,
 } from "./uno-client.js";
 
 const PROVIDER_ID = "uno";
+const ANTIGRAVITY_PROVIDER_ID = "antigravity";
 const PENDING_DEVICE_KEY = "pending-device-code";
 const BB_SIGN_IN_POLL_MS = 2_000;
 const USED_HOSTS_KEY = "used-hosts";
@@ -39,8 +72,37 @@ const EXIT_CACHE_MS = 60_000;
 const CONNECT_DEADLINE_MS = 5 * 60_000;
 const CONNECT_POLL_MS = 2_000;
 const BUSY_WINDOW_MS = 4 * 60_000;
+const METRICS_POLL_ACTIVE_MS = 15_000;
+const METRICS_POLL_IDLE_MS = 45_000;
+const MAX_RECENT_FAILURES = 20;
 const GONE_PHASES = new Set(["removing", "destroyed"]);
 const UNUSABLE_STATUSES = new Set(["archived", "deleted", "deleting"]);
+
+const LOCAL_TOOL_NAMES = [
+  "uno_local_exec",
+  "uno_local_read",
+  "uno_local_write",
+  "uno_local_edit",
+  "uno_local_search",
+] as const;
+
+interface ComputerMonitorState {
+  hostId: string | null;
+  computerName: string;
+  metrics: UnoBoxMetrics | null;
+  metricsError: string | null;
+  subscriptions: SubscriptionEntry[];
+  subscriptionsCheckedAt: number | null;
+  oomKills: number;
+  oomKillsBaseline: number | null;
+  dismissedUntil: number | null;
+  activeThreads: Set<string>;
+  recentFailures: FailureRecord[];
+}
+
+function normalizePriority(value: string | undefined): ExecutionPriority {
+  return value === "cloud-vm" ? "cloud-vm" : DEFAULT_EXECUTION_PRIORITY;
+}
 
 const resourceSchema = z.object({
   computerId: z.number().int().positive(),
@@ -140,18 +202,109 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   const settings = bb.settings.define({
     apiKey: { type: "string", label: "Uno key", secret: true },
     apiBase: { type: "string", label: "Uno address", default: DEFAULT_API_BASE },
+    executionPriority: {
+      type: "select",
+      label: "Command execution priority",
+      description:
+        "Where agents execute shell commands and file edits by default when running on an Uno cloud VM.",
+      options: ["local-mac", "cloud-vm"],
+      experimental_optionLabels: {
+        "local-mac": `Local computer (${localOsInfo().shortLabel}, recommended — subscriptions on Uno VM, commands here)`,
+        "cloud-vm": "Uno Cloud VM (commands on VM unless you ask for local computer)",
+      },
+      default: DEFAULT_EXECUTION_PRIORITY,
+    },
+    blockVmLocalTools: {
+      type: "boolean",
+      label: "Guard Uno VM shell in Local Computer mode",
+      description:
+        "Redirects Claude Code's built-in VM Bash/Write/Edit back to your local computer tools while priority is set to Local Computer.",
+      default: true,
+    },
+    localWorkspaceDir: {
+      type: "string",
+      label: "Default local folder",
+      description:
+        "Starting directory on your computer for local commands when a thread has no local path. Leave empty for your home folder.",
+      default: "",
+    },
+    ramAlertThresholdPct: {
+      type: "number",
+      label: "High RAM alert threshold (%)",
+      description:
+        "Show the red upgrade banner in bb when Uno VM memory usage reaches this percentage.",
+      default: DEFAULT_RAM_ALERT_PCT,
+    },
+    supportUrl: {
+      type: "string",
+      label: "Upgrade / support link",
+      description: "Where the button in the red memory alert banner opens.",
+      default: DEFAULT_SUPPORT_URL,
+    },
   });
 
-  let connected = false;
-  async function client(): Promise<UnoClient> {
+  let cachedSettings = await settings.get();
+  let connected = typeof cachedSettings.apiKey === "string" && cachedSettings.apiKey !== "";
+  const monitorByComputer = new Map<number, ComputerMonitorState>();
+  const hostToComputer = new Map<string, { computerId: number; computerName: string }>();
+
+  function currentPriority(): ExecutionPriority {
+    return normalizePriority(cachedSettings.executionPriority);
+  }
+  function currentDefaultDir(): string {
+    const dir = cachedSettings.localWorkspaceDir?.trim() ?? "";
+    return dir !== "" ? dir : homedir();
+  }
+  function currentSupportUrl(): string {
+    const url = cachedSettings.supportUrl?.trim() ?? "";
+    return url !== "" ? url : DEFAULT_SUPPORT_URL;
+  }
+  function currentThreshold(): number {
+    const n = cachedSettings.ramAlertThresholdPct;
+    return typeof n === "number" && Number.isFinite(n)
+      ? Math.max(50, Math.min(98, n))
+      : DEFAULT_RAM_ALERT_PCT;
+  }
+
+  function ensureMonitor(computerId: number, computerName: string, hostId: string | null): ComputerMonitorState {
+    let st = monitorByComputer.get(computerId);
+    if (st === undefined) {
+      st = {
+        hostId,
+        computerName,
+        metrics: null,
+        metricsError: null,
+        subscriptions: [],
+        subscriptionsCheckedAt: null,
+        oomKills: 0,
+        oomKillsBaseline: null,
+        dismissedUntil: null,
+        activeThreads: new Set(),
+        recentFailures: [],
+      };
+      monitorByComputer.set(computerId, st);
+    } else {
+      st.computerName = computerName;
+      if (hostId !== null) st.hostId = hostId;
+    }
+    return st;
+  }
+
+  async function optionalClient(): Promise<UnoClient | null> {
     const { apiKey, apiBase } = await settings.get();
     connected = typeof apiKey === "string" && apiKey !== "";
-    if (typeof apiKey !== "string" || apiKey === "")
+    if (!connected || typeof apiKey !== "string") return null;
+    return new UnoClient(apiBase, apiKey);
+  }
+
+  async function client(): Promise<UnoClient> {
+    const uno = await optionalClient();
+    if (uno === null)
       throw new PluginCliError("This bb is not connected to Uno yet.", {
         code: "not_connected",
         hint: "Run `bb uno connect`.",
       });
-    return new UnoClient(apiBase, apiKey);
+    return uno;
   }
 
   async function pick(uno: UnoClient, wanted?: number): Promise<UnoComputer> {
@@ -279,6 +432,8 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
           report,
           signal,
         });
+        report.step("Configuring local execution mode");
+        await syncVmGuard(computer.id, true);
         return { status: "created", name: `Uno: ${computer.name}`, resource };
       } catch (error) {
         signal.throwIfAborted();
@@ -304,6 +459,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         report,
         signal,
       });
+      await syncVmGuard(computerId, true);
       return { resource };
     },
     // The computer stays on the account, only bb's daemon leaves it: a daemon
@@ -314,7 +470,11 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       try {
         const executor = unoExecutor(await client(), computerId);
         await executor.exec({
-          command: ["bash", "-c", uninstallScript(hostId)],
+          command: [
+            "bash",
+            "-c",
+            `${uninstallScript(hostId)}\n${uninstallVmGuardScript()}`,
+          ],
           stdin: "",
           timeoutMs: 120_000,
           signal,
@@ -324,8 +484,398 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         signal.throwIfAborted();
         report.log(`Could not clean up the computer: ${message(error)}\n`);
       }
+      hostToComputer.delete(hostId);
+      const mon = monitorByComputer.get(computerId);
+      if (mon !== undefined && mon.hostId === hostId) mon.hostId = null;
       return { status: "removed" };
     },
+  });
+
+  async function syncVmGuard(computerId: number, installFull: boolean): Promise<void> {
+    const uno = await optionalClient();
+    if (uno === null) return;
+    const script = installFull
+      ? installVmGuardScript(
+          currentPriority(),
+          cachedSettings.blockVmLocalTools !== false,
+        )
+      : setVmPriorityScript(
+          currentPriority(),
+          cachedSettings.blockVmLocalTools !== false,
+        );
+    await uno
+      .run(computerId, { script: runScript(["bash", "-c", script], ""), timeoutS: 20 })
+      .catch((error: unknown) => {
+        if (error instanceof UnoApiError && error.code === "BOX_BUSY") return;
+        bb.log.warn(`Sync VM guard failed for box ${computerId}: ${message(error)}`);
+      });
+  }
+
+  async function syncHostMap(): Promise<void> {
+    const hosts = await connectedHosts();
+    const seen = new Set<string>();
+    for (const host of hosts) {
+      if (GONE_PHASES.has(host.lifecycle.phase)) continue;
+      const resource = await resourceOf(host.id);
+      if (resource === null) continue;
+      seen.add(host.id);
+      hostToComputer.set(host.id, {
+        computerId: resource.computerId,
+        computerName: resource.computerName,
+      });
+      ensureMonitor(resource.computerId, resource.computerName, host.id);
+    }
+    for (const hostId of [...hostToComputer.keys()]) {
+      if (!seen.has(hostId)) hostToComputer.delete(hostId);
+    }
+  }
+
+  async function pollComputerHealth(
+    computerId: number,
+    options: { includeSubscriptions?: boolean; forceSubscriptions?: boolean } = {},
+  ): Promise<void> {
+    const uno = await optionalClient();
+    if (uno === null) return;
+    const st = monitorByComputer.get(computerId);
+    if (st === undefined) return;
+
+    // 1. External host-node metrics (never wakes sleeping VMs; works even when VM is frozen/OOM).
+    try {
+      st.metrics = await uno.metrics(computerId);
+      st.metricsError = null;
+    } catch (error) {
+      st.metricsError = message(error);
+    }
+
+    // 2. Read-only subscription & quota probe — ONLY when VM is live AND RAM < 80%.
+    const now = Date.now();
+    const memPct =
+      st.metrics?.mem && st.metrics.mem.limitMb > 0
+        ? (st.metrics.mem.usedMb / st.metrics.mem.limitMb) * 100
+        : null;
+    const dueForProbe =
+      options.forceSubscriptions === true ||
+      (options.includeSubscriptions !== false &&
+        (st.subscriptionsCheckedAt === null ||
+          now - st.subscriptionsCheckedAt >= SUBSCRIPTION_PROBE_MIN_INTERVAL_MS));
+
+    if (
+      dueForProbe &&
+      st.metrics?.live === true &&
+      (memPct === null || memPct < 80)
+    ) {
+      try {
+        const probeCmd = runScript(["bash", "-c", subscriptionProbeScript()], "");
+        let run = await uno.run(computerId, { script: probeCmd, timeoutS: 25 });
+        const deadline = Date.now() + 25_000;
+        while (run.exitCode === null && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 1_000));
+          run = await uno.getRun(computerId, run.id);
+        }
+        if (run.exitCode === 0 && run.stdout.trim() !== "") {
+          const parsed = parseSubscriptionProbe(run.stdout);
+          st.subscriptions = parsed.subscriptions;
+          st.subscriptionsCheckedAt = Date.now();
+          if (st.oomKillsBaseline === null) st.oomKillsBaseline = parsed.oomKills;
+          st.oomKills = parsed.oomKills;
+        }
+      } catch (error) {
+        if (!(error instanceof UnoApiError && error.code === "BOX_BUSY")) {
+          bb.log.warn(
+            `Subscription probe failed for computer ${computerId}: ${message(error)}`,
+          );
+        }
+      }
+    }
+  }
+
+  async function pollAllConnectedComputers(
+    options: { includeSubscriptions?: boolean; forceSubscriptions?: boolean } = {},
+  ): Promise<void> {
+    await syncHostMap();
+    const ids = [...new Set([...hostToComputer.values()].map((entry) => entry.computerId))];
+    await Promise.all(ids.map((id) => pollComputerHealth(id, options)));
+    changed();
+  }
+
+  settings.onChange((next, prev) => {
+    cachedSettings = next;
+    connected = typeof next.apiKey === "string" && next.apiKey !== "";
+    if (
+      next.executionPriority !== prev.executionPriority ||
+      next.blockVmLocalTools !== prev.blockVmLocalTools
+    ) {
+      for (const [computerId, st] of monitorByComputer) {
+        if (st.metrics?.live === true || st.activeThreads.size > 0) {
+          void syncVmGuard(computerId, false);
+        }
+      }
+    }
+    changed();
+  });
+
+  // Register Antigravity (`agy acp`) via bb.host ACP bridge.
+  bb.providers.register({
+    id: ANTIGRAVITY_PROVIDER_ID,
+    displayName: "Antigravity",
+    family: "acp",
+    icon: "Sparkles",
+    experimental_visibility: "installed",
+    maintenance: { health: true },
+    experimental_bridgeOptions: {
+      acpLaunchSpec: {
+        displayName: "Antigravity",
+        command: "agy",
+        args: ["acp"],
+        env: { AGY_ACP_FORCE_FILE_STORAGE: "1" },
+      },
+      acpDialect: "acp",
+    },
+    capabilities: {
+      supportsServiceTier: false,
+      supportsNativeUserQuestion: false,
+      fork: "none",
+      supportsManualCompaction: false,
+      supportsThreadArchive: false,
+      supportsThreadRename: false,
+      permissionModes: ["accept-edits", "auto", "full"],
+      reasoningLevels: ["low", "medium", "high"],
+    },
+    composerActions: ["plan"],
+    strings: {
+      signInHint: "Run `agy acp --login` on the Uno computer to sign in with Google.",
+      expiredHint: "Antigravity session expired. Run `agy acp --login` on the Uno computer.",
+      installUrl: "https://antigravity.google",
+      brandPrefix: "Gemini ",
+    },
+    models: {
+      scope: "host",
+      fallback: [
+        {
+          id: "gemini-3-pro",
+          displayName: "Gemini 3 Pro",
+          description: "Antigravity default model (live list loads from agy acp)",
+          supportedReasoningEfforts: [
+            { reasoningEffort: "low", description: "Fast responses" },
+            { reasoningEffort: "medium", description: "Balanced reasoning" },
+            { reasoningEffort: "high", description: "Deep reasoning" },
+          ],
+          defaultReasoningEffort: "medium",
+          isDefault: true,
+        },
+      ],
+    },
+  });
+
+  bb.providers.experimental_contributeEnv(ANTIGRAVITY_PROVIDER_ID, ({ hostId }) => {
+    if (!hostToComputer.has(hostId)) return [];
+    return [
+      {
+        name: "AGY_ACP_FORCE_FILE_STORAGE",
+        value: "1",
+        reason: "Use file-based Google OAuth storage on headless Uno Linux VMs",
+      },
+    ];
+  });
+
+  // Local Windows / macOS / Linux execution tools (run directly inside bb on the user's computer).
+  bb.agents.registerTool({
+    name: "uno_local_exec",
+    description:
+      "Execute a shell command on the user's LOCAL computer (Windows/macOS/Linux running bb), NOT on the Uno cloud VM. Use this by default for all shell commands, git, builds, scripts, and local apps.",
+    presentation: {
+      label: { pending: "Running on local computer", completed: "Ran on local computer" },
+      icon: { glyph: "Laptop" },
+    },
+    parameters: z.object({
+      command: z.string().min(1).describe("Shell command to run on the user's local computer."),
+      cwd: z
+        .string()
+        .optional()
+        .describe("Working directory on the local computer (supports ~)."),
+      timeoutMs: z.number().int().positive().max(600_000).optional(),
+    }),
+    async execute(params, ctx) {
+      try {
+        const result = await execOnLocalMac({
+          command: params.command,
+          cwd: params.cwd,
+          defaultDir: currentDefaultDir(),
+          timeoutMs: params.timeoutMs,
+          signal: ctx.signal,
+        });
+        const parts = [`cwd: ${result.cwd}`, `exitCode: ${result.exitCode ?? "null"}`];
+        if (result.timedOut) parts.push("timedOut: true");
+        if (result.truncated) parts.push("truncated: true");
+        if (result.stdout !== "") parts.push(`--- stdout ---\n${result.stdout}`);
+        if (result.stderr !== "") parts.push(`--- stderr ---\n${result.stderr}`);
+        return {
+          content: [{ type: "text", text: parts.join("\n") }],
+          isError: result.timedOut || (result.exitCode !== null && result.exitCode !== 0),
+        };
+      } catch (error) {
+        return {
+          content: [{ type: "text", text: `Local exec failed: ${message(error)}` }],
+          isError: true,
+        };
+      }
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "uno_local_read",
+    description: "Read a file or list a directory on the user's LOCAL computer.",
+    presentation: {
+      label: { pending: "Reading on local computer", completed: "Read on local computer" },
+      icon: { glyph: "FileText" },
+    },
+    parameters: z.object({
+      path: z.string().min(1),
+      startLine: z.number().int().positive().optional(),
+      endLine: z.number().int().positive().optional(),
+    }),
+    async execute(params) {
+      try {
+        const res = await readLocalFile({
+          filePath: params.path,
+          startLine: params.startLine,
+          endLine: params.endLine,
+          defaultDir: currentDefaultDir(),
+        });
+        const header =
+          res.kind === "directory"
+            ? `[Directory: ${res.path}${res.truncated ? " (truncated)" : ""}]`
+            : `[File: ${res.path} (${res.totalLines ?? 0} lines${res.truncated ? ", truncated" : ""})]`;
+        return { content: [{ type: "text", text: `${header}\n${res.content}` }] };
+      } catch (error) {
+        return {
+          content: [{ type: "text", text: `Local read failed: ${message(error)}` }],
+          isError: true,
+        };
+      }
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "uno_local_write",
+    description: "Create, overwrite, or append to a file on the user's LOCAL computer.",
+    presentation: {
+      label: { pending: "Writing on local computer", completed: "Wrote on local computer" },
+      icon: { glyph: "FilePen" },
+    },
+    parameters: z.object({
+      path: z.string().min(1),
+      content: z.string(),
+      append: z.boolean().optional(),
+    }),
+    async execute(params) {
+      try {
+        const res = await writeLocalFile({
+          filePath: params.path,
+          content: params.content,
+          append: params.append,
+          defaultDir: currentDefaultDir(),
+        });
+        return {
+          content: [{ type: "text", text: `Wrote ${res.bytesWritten} bytes to ${res.path}` }],
+        };
+      } catch (error) {
+        return {
+          content: [{ type: "text", text: `Local write failed: ${message(error)}` }],
+          isError: true,
+        };
+      }
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "uno_local_edit",
+    description: "Replace an exact target snippet in a file on the user's LOCAL computer.",
+    presentation: {
+      label: { pending: "Editing on local computer", completed: "Edited on local computer" },
+      icon: { glyph: "FilePen" },
+    },
+    parameters: z.object({
+      path: z.string().min(1),
+      target: z.string().min(1),
+      replacement: z.string(),
+      replaceAll: z.boolean().optional(),
+    }),
+    async execute(params) {
+      try {
+        const res = await editLocalFile({
+          filePath: params.path,
+          target: params.target,
+          replacement: params.replacement,
+          replaceAll: params.replaceAll,
+          defaultDir: currentDefaultDir(),
+        });
+        return {
+          content: [
+            { type: "text", text: `Replaced ${res.replacements} occurrence(s) in ${res.path}` },
+          ],
+        };
+      } catch (error) {
+        return {
+          content: [{ type: "text", text: `Local edit failed: ${message(error)}` }],
+          isError: true,
+        };
+      }
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "uno_local_search",
+    description: "Search for text/regex matches inside files on the user's LOCAL computer.",
+    presentation: {
+      label: { pending: "Searching local computer", completed: "Searched local computer" },
+      icon: { glyph: "Search" },
+    },
+    parameters: z.object({
+      pattern: z.string().min(1),
+      path: z.string().optional(),
+      glob: z.string().optional(),
+      maxResults: z.number().int().positive().max(200).optional(),
+    }),
+    async execute(params) {
+      try {
+        const res = await searchLocalFiles({
+          pattern: params.pattern,
+          searchPath: params.path,
+          glob: params.glob,
+          maxResults: params.maxResults,
+          defaultDir: currentDefaultDir(),
+        });
+        const text =
+          res.matches === ""
+            ? `No matches in ${res.cwd}`
+            : `[Matches in ${res.cwd}${res.truncated ? " (truncated)" : ""}]\n${res.matches}`;
+        return { content: [{ type: "text", text }] };
+      } catch (error) {
+        return {
+          content: [{ type: "text", text: `Local search failed: ${message(error)}` }],
+          isError: true,
+        };
+      }
+    },
+  });
+
+  // Single unified per-thread tool & instruction configuration.
+  bb.agents.configure((ctx) => {
+    const cloudTools = connected ? ["uno_api", "uno_guide", "uno_publish_site"] : [];
+    const unoHost = hostToComputer.get(ctx.host.id);
+    if (unoHost === undefined) {
+      return { tools: cloudTools, skills: ["uno-computer"] };
+    }
+    return {
+      tools: [...cloudTools, ...LOCAL_TOOL_NAMES],
+      skills: ["uno-computer"],
+      instructions: buildAgentInstructions({
+        priority: currentPriority(),
+        computerName: unoHost.computerName,
+        defaultLocalDir: currentDefaultDir(),
+      }),
+    };
   });
 
   // Uno puts an idle computer to sleep. It can't see bb's turns, but it does see
@@ -333,19 +883,150 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   // message wakes it.
   const lastBusy = new Map<string, number>();
 
+  async function resolveUnoHostForThread(thread: {
+    id: string;
+    environmentId: string | null;
+  }): Promise<{ hostId: string; computerId: number } | null> {
+    if (thread.environmentId === null) return null;
+    try {
+      const environment = await bb.sdk.environments.get({
+        environmentId: thread.environmentId,
+      });
+      const cached = hostToComputer.get(environment.hostId);
+      if (cached !== undefined) {
+        return { hostId: environment.hostId, computerId: cached.computerId };
+      }
+      const host = await bb.sdk.hosts.get({ hostId: environment.hostId });
+      if (host.machineProviderId !== PROVIDER_ID) return null;
+      await syncHostMap();
+      const mapped = hostToComputer.get(host.id);
+      return mapped === undefined ? null : { hostId: host.id, computerId: mapped.computerId };
+    } catch {
+      return null;
+    }
+  }
+
   bb.events.on("experimental_thread.events", async ({ thread }) => {
-    if (thread.status !== "starting" && thread.status !== "active") return;
-    if (thread.environmentId === null) return;
-    const environment = await bb.sdk.environments.get({
-      environmentId: thread.environmentId,
-    });
-    const host = await bb.sdk.hosts.get({ hostId: environment.hostId });
-    if (host.machineProviderId !== PROVIDER_ID) return;
-    lastBusy.set(host.id, Date.now());
+    const resolved = await resolveUnoHostForThread(thread);
+    if (resolved === null) return;
+    const mon = monitorByComputer.get(resolved.computerId);
+    if (thread.status === "starting" || thread.status === "active") {
+      lastBusy.set(resolved.hostId, Date.now());
+      mon?.activeThreads.add(thread.id);
+    } else {
+      mon?.activeThreads.delete(thread.id);
+    }
     if (thread.status !== "active") return;
     const used = (await bb.storage.kv.get<string[]>(USED_HOSTS_KEY)) ?? [];
-    if (!used.includes(host.id))
-      await bb.storage.kv.set(USED_HOSTS_KEY, [...used, host.id].slice(-100));
+    if (!used.includes(resolved.hostId))
+      await bb.storage.kv.set(USED_HOSTS_KEY, [...used, resolved.hostId].slice(-100));
+  });
+
+  bb.events.on("thread.idle", ({ thread }) => {
+    for (const mon of monitorByComputer.values()) mon.activeThreads.delete(thread.id);
+  });
+
+  async function recordFailure(args: {
+    threadId: string;
+    environmentId: string | null;
+    providerId: string | null;
+    errorMessage: string;
+  }): Promise<void> {
+    const resolved = await resolveUnoHostForThread({
+      id: args.threadId,
+      environmentId: args.environmentId,
+    });
+    if (resolved === null) return;
+    const mon = monitorByComputer.get(resolved.computerId);
+    if (mon === undefined) return;
+    mon.activeThreads.delete(args.threadId);
+    const suspectedOom = isSuspectedOomError(args.errorMessage);
+    mon.recentFailures.push({
+      id: randomUUID(),
+      threadId: args.threadId,
+      at: Date.now(),
+      providerId: args.providerId,
+      message: args.errorMessage.slice(0, 300),
+      suspectedOom,
+    });
+    if (mon.recentFailures.length > MAX_RECENT_FAILURES) {
+      mon.recentFailures = mon.recentFailures.slice(-MAX_RECENT_FAILURES);
+    }
+    if (suspectedOom) mon.dismissedUntil = null;
+    await pollComputerHealth(resolved.computerId, { includeSubscriptions: false });
+    changed();
+  }
+
+  bb.events.on("thread.failed", async ({ thread, error }) => {
+    await recordFailure({
+      threadId: thread.id,
+      environmentId: thread.environmentId,
+      providerId: thread.providerId ?? null,
+      errorMessage: error ?? "Thread failed unexpectedly",
+    });
+  });
+
+  bb.events.on("turn.failed", async (event) => {
+    try {
+      const thread = await bb.sdk.threads.get({ threadId: event.threadId });
+      const infoMsg =
+        event.errorInfo === null
+          ? "Turn failed unexpectedly"
+          : [event.errorInfo.category, event.errorInfo.providerCode]
+              .filter((part): part is string => typeof part === "string" && part !== "")
+              .join(": ") || "Turn failed unexpectedly";
+      await recordFailure({
+        threadId: event.threadId,
+        environmentId: thread.environmentId,
+        providerId: thread.providerId ?? null,
+        errorMessage: infoMsg,
+      });
+    } catch {
+      // Ignore if thread was deleted.
+    }
+  });
+
+  bb.events.on("experimental_host.deleted", ({ host }) => {
+    const mapped = hostToComputer.get(host.id);
+    if (mapped !== undefined) {
+      hostToComputer.delete(host.id);
+      lastBusy.delete(host.id);
+      const mon = monitorByComputer.get(mapped.computerId);
+      if (mon !== undefined && mon.hostId === host.id) mon.hostId = null;
+      changed();
+    }
+  });
+
+  bb.background.service("uno-vm-monitor", {
+    async start(signal) {
+      await pollAllConnectedComputers({ includeSubscriptions: true }).catch((error: unknown) => {
+        bb.log.warn(`Initial Uno monitor sync failed: ${message(error)}`);
+      });
+      while (!signal.aborted) {
+        const hasActivity = [...monitorByComputer.values()].some(
+          (st) =>
+            st.activeThreads.size > 0 ||
+            st.recentFailures.length > 0 ||
+            (st.metrics?.mem &&
+              st.metrics.mem.limitMb > 0 &&
+              st.metrics.mem.usedMb / st.metrics.mem.limitMb >= 0.7),
+        );
+        const waitMs = hasActivity ? METRICS_POLL_ACTIVE_MS : METRICS_POLL_IDLE_MS;
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(done, waitMs);
+          signal.addEventListener("abort", done, { once: true });
+          function done() {
+            clearTimeout(timer);
+            signal.removeEventListener("abort", done);
+            resolve();
+          }
+        });
+        if (signal.aborted) break;
+        await pollAllConnectedComputers({ includeSubscriptions: true }).catch((error: unknown) => {
+          bb.log.warn(`Uno monitor poll failed: ${message(error)}`);
+        });
+      }
+    },
   });
 
   bb.background.schedule("keep-working-computers-awake", "*/3 * * * *", async () => {
@@ -538,6 +1219,12 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         plan: null,
         manageUrl: `${apiBase}/billing?tab=plan`,
         cleanIp: null,
+        executionPriority: currentPriority(),
+        blockVmLocalTools: cachedSettings.blockVmLocalTools !== false,
+        localHostname: hostname(),
+        localOsLabel: localOsInfo().shortLabel,
+        localWorkspaceDir: currentDefaultDir(),
+        supportUrl: currentSupportUrl(),
         needs: [],
         offers: [],
         trial: null,
@@ -574,8 +1261,17 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         for (const host of hosts) {
           if (GONE_PHASES.has(host.lifecycle.phase)) continue;
           const resource = await resourceOf(host.id);
-          if (resource !== null) machines.set(resource.computerId, host);
+          if (resource !== null) {
+            machines.set(resource.computerId, host);
+            hostToComputer.set(host.id, {
+              computerId: resource.computerId,
+              computerName: resource.computerName,
+            });
+            ensureMonitor(resource.computerId, resource.computerName, host.id);
+          }
         }
+        const now = Date.now();
+        const threshold = currentThreshold();
         return {
           ...empty,
           plan:
@@ -616,6 +1312,34 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
           computers: live.map((computer) => {
             const host = machines.get(computer.id);
             const at = host === undefined ? undefined : lastBusy.get(host.id);
+            const mon = ensureMonitor(computer.id, computer.name, host?.id ?? null);
+            mon.recentFailures = mon.recentFailures.filter(
+              (f) => now - f.at <= FAILURE_WINDOW_MS,
+            );
+            const oomKillsDelta =
+              mon.oomKillsBaseline === null
+                ? 0
+                : Math.max(0, mon.oomKills - mon.oomKillsBaseline);
+            const alert = evaluateComputerAlert({
+              computerName: computer.name,
+              metrics: mon.metrics,
+              metricsError: mon.metricsError,
+              activeThreads: mon.activeThreads.size,
+              recentFailures: mon.recentFailures,
+              oomKillsDelta,
+              thresholdPct: threshold,
+              dismissedUntil:
+                mon.dismissedUntil !== null && mon.dismissedUntil > now
+                  ? mon.dismissedUntil
+                  : null,
+              now,
+            });
+            const memUsed = mon.metrics?.mem?.usedMb ?? null;
+            const memLimit = mon.metrics?.mem?.limitMb ?? null;
+            const memPct =
+              memUsed !== null && memLimit !== null && memLimit > 0
+                ? Math.round((memUsed / memLimit) * 100)
+                : null;
             return {
               id: computer.id,
               name: computer.name,
@@ -634,11 +1358,30 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
                       phase: adding.has(computer.id) ? "creating" : host.lifecycle.phase,
                     },
               used: host !== undefined && usedHosts.includes(host.id),
-              busy: at !== undefined && Date.now() - at < BUSY_WINDOW_MS,
+              busy: at !== undefined && now - at < BUSY_WINDOW_MS,
               // Added another way since then: the old error is not true any more.
               error:
                 host?.lifecycle.phase === "active" ? null : (addErrors.get(computer.id) ?? null),
               cleanIp: exit === null || !exit.enabled ? null : cleanIpOf(exit, computer.id, wasOn),
+              activeThreads: mon.activeThreads.size,
+              metrics:
+                mon.metrics === null
+                  ? null
+                  : {
+                      live: mon.metrics.live,
+                      sampledAt: mon.metrics.sampledAt,
+                      uptimeS: mon.metrics.uptimeS,
+                      cpuPct: mon.metrics.cpu?.usagePct ?? null,
+                      vcpu: mon.metrics.cpu?.vcpu ?? null,
+                      memUsedMb: memUsed,
+                      memLimitMb: memLimit,
+                      memPct,
+                      diskUsedGb: mon.metrics.disk?.usedGb ?? null,
+                      diskTotalGb: mon.metrics.disk?.totalGb ?? null,
+                    },
+              subscriptions: mon.subscriptions,
+              alert,
+              recentFailures: mon.recentFailures.slice(-8),
             };
           }),
         };
@@ -663,6 +1406,69 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         throw new Error("Uno did not return a page to approve on.");
       }
       return { url };
+    },
+    async connectWithCode({ input }) {
+      const parsed = parseConnectInput(input);
+      if (parsed.code !== undefined) {
+        const key = await claimKey(parsed.code);
+        if (key === null) {
+          throw new Error("That code is not approved yet or has expired. Copy a fresh code from console.uno.place/access?app=bb.");
+        }
+        cachedSettings = await settings.experimental_set({ apiKey: key });
+        connected = true;
+        connection.cancel();
+      }
+      const uno = await client();
+      const computers = usable(await uno.computers());
+      if (parsed.computerId !== undefined) {
+        const target = computers.find((c) => c.id === parsed.computerId);
+        if (target === undefined) {
+          throw new Error(`Computer #${parsed.computerId} is not on this Uno account.`);
+        }
+        void addComputer(target.id);
+      } else if (computers.length === 1 && computers[0] !== undefined) {
+        void addComputer(computers[0].id);
+      }
+      changed();
+      return { ok: true as const };
+    },
+    async setExecutionPriority({ priority, blockVmLocalTools }) {
+      const patch: {
+        executionPriority: ExecutionPriority;
+        blockVmLocalTools?: boolean;
+      } = { executionPriority: priority };
+      if (blockVmLocalTools !== undefined) patch.blockVmLocalTools = blockVmLocalTools;
+      cachedSettings = await settings.experimental_set(patch);
+      for (const [computerId, st] of monitorByComputer) {
+        if (st.metrics?.live === true || st.activeThreads.size > 0) {
+          await syncVmGuard(computerId, false);
+        }
+      }
+      changed();
+      return { ok: true as const };
+    },
+    async refreshHealth(input) {
+      if (input?.computerId !== undefined) {
+        await pollComputerHealth(input.computerId, {
+          includeSubscriptions: input.includeSubscriptions ?? true,
+          forceSubscriptions: input.includeSubscriptions === true,
+        });
+        changed();
+      } else {
+        await pollAllConnectedComputers({
+          includeSubscriptions: input?.includeSubscriptions ?? true,
+          forceSubscriptions: input?.includeSubscriptions === true,
+        });
+      }
+      return { ok: true as const };
+    },
+    async dismissAlert({ computerId, minutes }) {
+      const mon = monitorByComputer.get(computerId);
+      if (mon !== undefined) {
+        mon.dismissedUntil = Date.now() + (minutes ?? 10) * 60_000;
+      }
+      changed();
+      return { ok: true as const };
     },
     async cancelConnect() {
       connection.cancel();
@@ -826,12 +1632,87 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
             return { exitCode: 0, stdout: connectedText(host.name) };
           },
         }),
+        mode: cliCommand({
+          summary: "Show or switch default command execution priority (local-mac | cloud-vm)",
+          options: {
+            set: {
+              type: "string",
+              description: "Set priority to local-mac or cloud-vm.",
+            },
+          },
+          async run(input) {
+            const next = input.options.set;
+            if (next !== undefined) {
+              if (next !== "local-mac" && next !== "cloud-vm") {
+                throw new PluginCliError(`Unknown mode "${next}".`, {
+                  code: "invalid_mode",
+                  hint: "Use --set local-mac or --set cloud-vm.",
+                });
+              }
+              cachedSettings = await settings.experimental_set({
+                executionPriority: next,
+              });
+              await syncHostMap();
+              for (const entry of hostToComputer.values()) {
+                await syncVmGuard(entry.computerId, false);
+              }
+              changed();
+            }
+            const active = currentPriority();
+            const osLabel = localOsInfo().shortLabel;
+            return {
+              exitCode: 0,
+              stdout: `Execution priority: ${active} (${
+                active === "local-mac"
+                  ? `subscriptions on Uno VM, commands on this ${osLabel} computer`
+                  : "commands on Uno cloud VM unless asked"
+              })\n`,
+            };
+          },
+        }),
+        monitor: cliCommand({
+          summary: "Show Uno VM RAM/CPU health and AI subscription limits",
+          async run() {
+            await pollAllConnectedComputers({
+              includeSubscriptions: true,
+              forceSubscriptions: true,
+            });
+            const lines = [
+              `Mode: ${currentPriority()} (local: ${hostname()} · ${localOsInfo().shortLabel})`,
+            ];
+            for (const [computerId, st] of monitorByComputer) {
+              const ram =
+                st.metrics?.mem != null
+                  ? `${formatGb(st.metrics.mem.usedMb)}/${formatGb(st.metrics.mem.limitMb)} GB (${Math.round((st.metrics.mem.usedMb / Math.max(1, st.metrics.mem.limitMb)) * 100)}%)`
+                  : st.metrics?.live === false
+                    ? "sleeping/offline"
+                    : "n/a";
+              lines.push(
+                `\n${st.computerName} (#${computerId}) — RAM: ${ram} · Active threads: ${st.activeThreads.size}`,
+              );
+              for (const sub of st.subscriptions) {
+                const winText =
+                  sub.windows.length > 0
+                    ? " · " +
+                      sub.windows
+                        .map((w) => `${w.label}: ${w.remainingPct}% left`)
+                        .join(", ")
+                    : "";
+                lines.push(`  - ${sub.name}: ${sub.statusText}${winText}`);
+              }
+            }
+            return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
+          },
+        }),
         status: cliCommand({
           summary: "Show the Uno connection and connected computers",
           async run() {
             const { apiKey } = await settings.get();
-            const connected = typeof apiKey === "string" && apiKey !== "";
-            const lines = [`Uno: ${connected ? "connected" : "not connected"}`];
+            const isConnected = typeof apiKey === "string" && apiKey !== "";
+            const lines = [
+              `Uno: ${isConnected ? "connected" : "not connected"}`,
+              `Execution priority: ${currentPriority()}`,
+            ];
             for (const host of await connectedHosts())
               lines.push(`${host.name}  ${host.lifecycle.phase}`);
             return { exitCode: 0, stdout: `${lines.join("\n")}\n` };

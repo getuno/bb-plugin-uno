@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-uno",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "description": "Run threads on your own cloud computer with a Clean IP. Agents put sites and bots online and ask before important steps.",
   "license": "MIT",
@@ -28,7 +28,8 @@
     "skills": [
       "skills"
     ],
-    "app": "./app.tsx"
+    "app": "./app.tsx",
+    "host": "./host.ts"
   },
   "bbMarketplace": {
     "category": "cloud-and-remote",

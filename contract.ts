@@ -8,6 +8,60 @@ const machineSchema = z.object({
   phase: z.string(),
 });
 
+export const executionPrioritySchema = z.enum(["local-mac", "cloud-vm"]);
+
+export const subscriptionWindowSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  remainingPct: z.number(),
+  usedPct: z.number(),
+  resetsAt: z.string().nullable(),
+});
+export type SubscriptionWindow = z.infer<typeof subscriptionWindowSchema>;
+
+export const subscriptionEntrySchema = z.object({
+  id: z.enum(["claude", "antigravity", "codex", "gemini"]),
+  name: z.string(),
+  installed: z.boolean(),
+  signedIn: z.boolean(),
+  plan: z.string().nullable(),
+  statusText: z.string(),
+  signInHint: z.string(),
+  windows: z.array(subscriptionWindowSchema),
+});
+export type SubscriptionEntry = z.infer<typeof subscriptionEntrySchema>;
+
+export const computerMetricsSchema = z.object({
+  live: z.boolean(),
+  sampledAt: z.string().nullable(),
+  uptimeS: z.number(),
+  cpuPct: z.number().nullable(),
+  vcpu: z.number().nullable(),
+  memUsedMb: z.number().nullable(),
+  memLimitMb: z.number().nullable(),
+  memPct: z.number().nullable(),
+  diskUsedGb: z.number().nullable(),
+  diskTotalGb: z.number().nullable(),
+});
+
+export const recentFailureSchema = z.object({
+  id: z.string(),
+  threadId: z.string(),
+  at: z.number(),
+  providerId: z.string().nullable(),
+  message: z.string(),
+  suspectedOom: z.boolean(),
+});
+
+export const computerAlertSchema = z.object({
+  level: z.enum(["ok", "warning", "critical"]),
+  reason: z.enum(["ok", "high_ram", "critical_ram", "oom_killed", "vm_down"]),
+  headline: z.string(),
+  detail: z.string(),
+  dismissedUntil: z.number().nullable(),
+});
+export type ComputerAlert = z.infer<typeof computerAlertSchema>;
+
 const computerCleanIpSchema = z.object({
   state: z.enum(["on", "ordering", "down", "off", "unavailable"]),
   countryName: z.string(),
@@ -65,6 +119,11 @@ const computerSchema = z.object({
   used: z.boolean(),
   error: z.object({ text: z.string(), needsBbAccount: z.boolean() }).nullable(),
   cleanIp: computerCleanIpSchema.nullable(),
+  activeThreads: z.number(),
+  metrics: computerMetricsSchema.nullable(),
+  subscriptions: z.array(subscriptionEntrySchema),
+  alert: computerAlertSchema,
+  recentFailures: z.array(recentFailureSchema),
 });
 export type ComputerView = z.infer<typeof computerSchema>;
 
@@ -103,6 +162,12 @@ const overviewSchema = z.object({
   trial: trialSchema.nullable(),
   /** Null when the account does not have the feature. */
   cleanIp: cleanIpSchema.nullable(),
+  executionPriority: executionPrioritySchema,
+  blockVmLocalTools: z.boolean(),
+  localHostname: z.string(),
+  localOsLabel: z.string(),
+  localWorkspaceDir: z.string(),
+  supportUrl: z.string(),
   computers: z.array(computerSchema),
 });
 export type Overview = z.infer<typeof overviewSchema>;
@@ -113,8 +178,35 @@ const ok = z.object({ ok: z.literal(true) });
 export const rpcContract = defineRpcContract({
   overview: { input: z.null(), output: overviewSchema },
   connect: { input: z.null(), output: z.object({ url: z.string() }) },
+  connectWithCode: {
+    input: z.object({ input: z.string().min(1).max(2048) }).strict(),
+    output: ok,
+  },
   cancelConnect: { input: z.null(), output: ok },
   disconnect: { input: z.null(), output: ok },
+  setExecutionPriority: {
+    input: z
+      .object({
+        priority: executionPrioritySchema,
+        blockVmLocalTools: z.boolean().optional(),
+      })
+      .strict(),
+    output: ok,
+  },
+  refreshHealth: {
+    input: z
+      .object({
+        computerId: z.number().int().positive().optional(),
+        includeSubscriptions: z.boolean().optional(),
+      })
+      .strict()
+      .nullable(),
+    output: ok,
+  },
+  dismissAlert: {
+    input: computerInput.extend({ minutes: z.number().int().positive().max(120).optional() }),
+    output: ok,
+  },
   trialLink: {
     input: z.object({ plan: z.string().max(40) }).strict(),
     output: z.object({ url: z.string() }),

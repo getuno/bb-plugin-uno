@@ -6,9 +6,15 @@ Early access. This is an Uno plugin, not an official bb one.
 
 ## Connect
 
-Open **Uno** in bb's sidebar, press **Connect Uno**, then **Approve** in the browser. Press **Add to bb** next to a computer. That is all: the plan, computers, sign-ins and a terminal are on the same page.
+Open **Uno** in bb's sidebar, press **Connect Uno**, then **Approve** in the browser — or paste your code / line from [console.uno.place/access?app=bb](https://console.uno.place/access?app=bb) right into the Uno page (no terminal needed, works on Windows, macOS & Linux). Press **Add to bb** next to a computer. That is all: the plan, computers, sign-ins, live RAM/subscription monitor and a terminal are on the same page.
 
 From a terminal instead: get your line at [console.uno.place/access?app=bb](https://console.uno.place/access?app=bb), or run `bb uno connect`.
+
+## Local execution, Antigravity & RAM alerts
+
+- **Cloud subscriptions, local computer hands (default):** Your AI subscriptions (Claude, Antigravity, Codex, Gemini) and Clean IP stay on your Uno cloud VM, while commands and file edits run on your local Windows, macOS or Linux computer by default (`uno_local_exec`, `uno_local_read`, `uno_local_write`, `uno_local_edit`, `uno_local_search`). Switch priority anytime on the **Uno** page, in plugin settings, or via `bb uno mode --set cloud-vm`.
+- **Antigravity (`agy acp`):** Exposed automatically as a provider in bb on Uno VMs where `agy` is installed.
+- **Live RAM & subscription monitor:** The Uno page shows live VM memory/CPU load, active threads and remaining plan limits for Claude, Antigravity, Codex and Gemini. If RAM fills up or agents hit OOM, bb shows a red alert banner right above the composer with a direct upgrade/support link.
 
 ## Clean IP
 

@@ -45,6 +45,7 @@ const signIn = (cli: string, command: string) =>
   `bash -lc 'if command -v ${cli} >/dev/null; then ${command}; else echo "${cli} is not on this computer yet. Install it in bb: Settings, Machines."; fi; exec bash -l'`;
 const SIGN_IN = {
   claude: signIn("claude", "claude auth login"),
+  antigravity: signIn("agy", "agy acp --login"),
   codex: signIn("codex", "codex login --device-auth"),
 };
 
@@ -109,6 +110,8 @@ function Muted({ children }: { children: ReactNode }) {
 function Connect({ uno, overview }: { uno: Uno; overview: Overview }) {
   const navigate = useBbNavigate();
   const [busy, setBusy] = useState(false);
+  const [codeInput, setCodeInput] = useState("");
+  const [pasteError, setPasteError] = useState<string | null>(null);
   const connect = async () => {
     setBusy(true);
     try {
@@ -117,6 +120,20 @@ function Connect({ uno, overview }: { uno: Uno; overview: Overview }) {
       uno.refresh();
     } catch (error) {
       toast.error("Could not reach Uno", { description: errorText(error) });
+    } finally {
+      setBusy(false);
+    }
+  };
+  const connectByCode = async () => {
+    if (codeInput.trim() === "") return;
+    setBusy(true);
+    setPasteError(null);
+    try {
+      await uno.rpc.call("connectWithCode", { input: codeInput.trim() });
+      setCodeInput("");
+      uno.refresh();
+    } catch (error) {
+      setPasteError(errorText(error));
     } finally {
       setBusy(false);
     }
@@ -172,6 +189,35 @@ function Connect({ uno, overview }: { uno: Uno; overview: Overview }) {
       <Button size="sm" disabled={busy} onClick={() => void connect()}>
         {busy ? "Opening…" : "Connect Uno"}
       </Button>
+      <form
+        className="space-y-2 border-t border-border pt-3"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void connectByCode();
+        }}
+      >
+        <Muted>
+          Or paste a one-time code or connect line from console.uno.place/access?app=bb (works on Windows, macOS & Linux — no terminal needed):
+        </Muted>
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            className={cn(FIELD, "min-w-0 flex-1")}
+            aria-label="Uno connect code or command"
+            placeholder="Paste code or command…"
+            value={codeInput}
+            disabled={busy}
+            onChange={(event) => setCodeInput(event.target.value)}
+          />
+          <Button size="sm" type="submit" variant="outline" disabled={busy || codeInput.trim() === ""}>
+            Connect
+          </Button>
+        </div>
+        {pasteError === null ? null : (
+          <p role="alert" className="text-xs text-destructive">
+            {pasteError}
+          </p>
+        )}
+      </form>
     </Card>
   );
 }
@@ -694,10 +740,162 @@ function Computer({
             size="sm"
             variant="outline"
             disabled={busy}
+            onClick={() => void terminal(machine.hostId, SIGN_IN.antigravity)}
+          >
+            Antigravity
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
             onClick={() => void terminal(machine.hostId, SIGN_IN.codex)}
           >
             Codex
           </Button>
+        </div>
+      ) : null}
+      {computer.alert.level === "ok" ? null : (
+        <div
+          role="alert"
+          className={cn(
+            "flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs",
+            computer.alert.level === "critical"
+              ? "border-destructive/50 bg-destructive/10 text-foreground"
+              : "border-amber-500/40 bg-amber-500/10 text-foreground",
+          )}
+        >
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <p
+              className={cn(
+                "font-semibold",
+                computer.alert.level === "critical" ? "text-destructive" : "text-amber-600 dark:text-amber-400",
+              )}
+            >
+              {computer.alert.headline}
+            </p>
+            <p className="text-muted-foreground">{computer.alert.detail}</p>
+          </div>
+          <Button
+            size="sm"
+            variant={computer.alert.level === "critical" ? "destructive" : "outline"}
+            onClick={() => navigate.openUrl(overview.supportUrl)}
+          >
+            Обновить тариф ↗
+          </Button>
+        </div>
+      )}
+      {machine !== null && inBb && (computer.metrics !== null || computer.subscriptions.length > 0) ? (
+        <div className="space-y-2 rounded-md border border-border/70 bg-muted/20 p-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+              {computer.metrics?.memUsedMb != null && computer.metrics.memLimitMb != null ? (
+                <span>
+                  RAM:{" "}
+                  <strong className="text-foreground">
+                    {gb(computer.metrics.memUsedMb)} / {gb(computer.metrics.memLimitMb)} ({computer.metrics.memPct ?? 0}%)
+                  </strong>
+                </span>
+              ) : null}
+              {computer.metrics?.cpuPct != null ? (
+                <span>CPU: {Math.round(computer.metrics.cpuPct)}%</span>
+              ) : null}
+              <span>Active threads: {computer.activeThreads}</span>
+            </div>
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={busy}
+              onClick={() =>
+                void act(() =>
+                  uno.rpc.call("refreshHealth", {
+                    computerId: computer.id,
+                    includeSubscriptions: true,
+                  }),
+                )
+              }
+            >
+              Refresh limits
+            </Button>
+          </div>
+          {computer.metrics?.memPct != null ? (
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+              <div
+                className={cn(
+                  "h-full rounded-full transition-all",
+                  computer.metrics.memPct >= 85
+                    ? "bg-destructive"
+                    : computer.metrics.memPct >= 70
+                      ? "bg-amber-500"
+                      : "bg-foreground/60",
+                )}
+                style={{ width: `${Math.max(0, Math.min(100, computer.metrics.memPct))}%` }}
+              />
+            </div>
+          ) : null}
+          {computer.subscriptions.length > 0 ? (
+            <div className="grid gap-2 pt-1 sm:grid-cols-2">
+              {computer.subscriptions.map((sub) => (
+                <div
+                  key={sub.id}
+                  className="space-y-1 rounded-md border border-border/70 bg-card px-2.5 py-2 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium text-foreground">
+                      {sub.name}
+                      {sub.plan ? ` · ${sub.plan}` : ""}
+                    </span>
+                    <span
+                      className={cn(
+                        "rounded-full border px-1.5 py-0.5 text-[11px]",
+                        sub.signedIn
+                          ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                          : "border-border text-muted-foreground",
+                      )}
+                    >
+                      {sub.statusText}
+                    </span>
+                  </div>
+                  {sub.windows.length > 0 ? (
+                    sub.windows.map((win) => (
+                      <div key={win.id} className="space-y-0.5">
+                        <div className="flex justify-between text-[11px] text-muted-foreground">
+                          <span>{win.label}</span>
+                          <span className="font-medium text-foreground">{win.remainingPct}% left</span>
+                        </div>
+                        <div className="h-1 w-full overflow-hidden rounded-full bg-muted">
+                          <div
+                            className={cn(
+                              "h-full rounded-full",
+                              win.remainingPct <= 15
+                                ? "bg-destructive"
+                                : win.remainingPct <= 35
+                                  ? "bg-amber-500"
+                                  : "bg-emerald-500",
+                            )}
+                            style={{ width: `${Math.max(0, Math.min(100, win.remainingPct))}%` }}
+                          />
+                        </div>
+                      </div>
+                    ))
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          ) : null}
+          {computer.recentFailures.length > 0 ? (
+            <div className="space-y-1 pt-1">
+              {computer.recentFailures.slice(-3).map((failure) => (
+                <p
+                  key={failure.id}
+                  className="rounded border border-destructive/30 bg-destructive/5 px-2 py-1 text-[11px] text-foreground"
+                >
+                  {failure.suspectedOom ? "[RAM/OOM] " : ""}
+                  {failure.providerId ? `${failure.providerId}: ` : ""}
+                  {failure.message}
+                </p>
+              ))}
+            </div>
+          ) : null}
         </div>
       ) : null}
       {confirming === null ? null : (
@@ -803,6 +1001,114 @@ function NewComputer({ uno, onDone }: { uno: Uno; onDone: () => void }) {
   );
 }
 
+function ExecutionPriorityCard({ uno, overview }: { uno: Uno; overview: Overview }) {
+  const [busy, setBusy] = useState(false);
+  const switchPriority = async (priority: "local-mac" | "cloud-vm") => {
+    setBusy(true);
+    try {
+      await uno.rpc.call("setExecutionPriority", { priority });
+      uno.refresh();
+    } catch (error) {
+      toast.error("Could not update execution mode", { description: errorText(error) });
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Card className="space-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 space-y-0.5">
+          <p className="text-sm font-medium">Command execution priority</p>
+          <Muted>
+            {overview.executionPriority === "local-mac"
+              ? `Subscriptions & Clean IP run on your Uno VM; commands and files execute on this ${overview.localOsLabel} computer (${overview.localHostname}) by default.`
+              : `Commands run on your Uno cloud VM by default; this ${overview.localOsLabel} computer is used only when you ask.`}
+          </Muted>
+        </div>
+        <div className="flex gap-1.5">
+          <Button
+            size="sm"
+            variant={overview.executionPriority === "local-mac" ? "default" : "outline"}
+            disabled={busy}
+            onClick={() => void switchPriority("local-mac")}
+          >
+            Local ({overview.localOsLabel})
+          </Button>
+          <Button
+            size="sm"
+            variant={overview.executionPriority === "cloud-vm" ? "default" : "outline"}
+            disabled={busy}
+            onClick={() => void switchPriority("cloud-vm")}
+          >
+            Uno VM
+          </Button>
+        </div>
+      </div>
+    </Card>
+  );
+}
+
+function RamAlertBanner() {
+  const uno = useUno();
+  const navigate = useBbNavigate();
+  const overview = uno.overview;
+  if (overview === null || !overview.connected) return null;
+  const now = Date.now();
+  const flagged = overview.computers.filter(
+    (c) =>
+      c.alert.level !== "ok" &&
+      (c.alert.dismissedUntil === null || c.alert.dismissedUntil <= now),
+  );
+  const affected = flagged.find((c) => c.alert.level === "critical") ?? flagged[0];
+  if (affected === undefined) return null;
+  const isCritical = affected.alert.level === "critical";
+  return (
+    <div
+      role="alert"
+      className={cn(
+        "flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs",
+        isCritical
+          ? "border-destructive/50 bg-destructive/10 text-foreground"
+          : "border-amber-500/40 bg-amber-500/10 text-foreground",
+      )}
+    >
+      <div className="min-w-0 flex-1 space-y-0.5">
+        <p
+          className={cn(
+            "font-semibold",
+            isCritical ? "text-destructive" : "text-amber-600 dark:text-amber-400",
+          )}
+        >
+          {affected.alert.headline}
+        </p>
+        <p className="text-muted-foreground">{affected.alert.detail}</p>
+      </div>
+      <div className="flex items-center gap-1.5">
+        <Button
+          size="sm"
+          variant={isCritical ? "destructive" : "default"}
+          onClick={() => navigate.openUrl(overview.supportUrl)}
+        >
+          Обновить тариф ↗
+        </Button>
+        <Button size="sm" variant="outline" onClick={() => navigate.toPluginPanel("uno")}>
+          Uno
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          aria-label="Dismiss memory warning"
+          onClick={() =>
+            void uno.rpc.call("dismissAlert", { computerId: affected.id, minutes: 10 }).then(uno.refresh)
+          }
+        >
+          ✕
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 function UnoView() {
   const uno = useUno();
   const navigate = useBbNavigate();
@@ -821,6 +1127,7 @@ function UnoView() {
           {overview.error}
         </p>
       )}
+      <ExecutionPriorityCard uno={uno} overview={overview} />
       {overview.cleanIp === null ? null : <CleanIp uno={uno} cleanIp={overview.cleanIp} />}
       <Card className="space-y-3">
         <div className="flex items-center justify-between gap-3">
@@ -981,4 +1288,14 @@ export default definePluginApp((app) => {
   });
   app.slots.settingsSection({ id: "uno", title: "Uno account", component: UnoView });
   app.slots.pendingInteraction({ id: "approve", component: Approval });
+  app.composer.customize({
+    id: "uno-ram-alert",
+    banners: [
+      {
+        id: "uno-ram-alert-banner",
+        chrome: "bare",
+        component: RamAlertBanner,
+      },
+    ],
+  });
 });
