@@ -62,7 +62,7 @@ import {
 } from "./uno-client.js";
 
 const PROVIDER_ID = "uno";
-const ANTIGRAVITY_PROVIDER_ID = "antigravity";
+const ANTIGRAVITY_PROVIDER_ID = "acp-antigravity";
 const PENDING_DEVICE_KEY = "pending-device-code";
 const BB_SIGN_IN_POLL_MS = 2_000;
 const USED_HOSTS_KEY = "used-hosts";
@@ -614,59 +614,8 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     changed();
   });
 
-  // Register Antigravity (`agy acp`) via bb.host ACP bridge.
-  bb.providers.register({
-    id: ANTIGRAVITY_PROVIDER_ID,
-    displayName: "Antigravity",
-    family: "acp",
-    icon: "Sparkles",
-    experimental_visibility: "installed",
-    maintenance: { health: true },
-    experimental_bridgeOptions: {
-      acpLaunchSpec: {
-        displayName: "Antigravity",
-        command: "agy",
-        args: ["acp"],
-        env: { AGY_ACP_FORCE_FILE_STORAGE: "1" },
-      },
-      acpDialect: "acp",
-    },
-    capabilities: {
-      supportsServiceTier: false,
-      supportsNativeUserQuestion: false,
-      fork: "none",
-      supportsManualCompaction: false,
-      supportsThreadArchive: false,
-      supportsThreadRename: false,
-      permissionModes: ["accept-edits", "auto", "full"],
-      reasoningLevels: ["low", "medium", "high"],
-    },
-    composerActions: ["plan"],
-    strings: {
-      signInHint: "Run `agy acp --login` on the Uno computer to sign in with Google.",
-      expiredHint: "Antigravity session expired. Run `agy acp --login` on the Uno computer.",
-      installUrl: "https://antigravity.google",
-      brandPrefix: "Gemini ",
-    },
-    models: {
-      scope: "host",
-      fallback: [
-        {
-          id: "gemini-3-pro",
-          displayName: "Gemini 3 Pro",
-          description: "Antigravity default model (live list loads from agy acp)",
-          supportedReasoningEfforts: [
-            { reasoningEffort: "low", description: "Fast responses" },
-            { reasoningEffort: "medium", description: "Balanced reasoning" },
-            { reasoningEffort: "high", description: "Deep reasoning" },
-          ],
-          defaultReasoningEffort: "medium",
-          isDefault: true,
-        },
-      ],
-    },
-  });
-
+  // Configure file-based Google OAuth storage for bb's built-in Antigravity (ACP)
+  // provider when running on headless Uno Linux cloud VMs.
   bb.providers.experimental_contributeEnv(ANTIGRAVITY_PROVIDER_ID, ({ hostId }) => {
     if (!hostToComputer.has(hostId)) return [];
     return [

@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-uno",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "module",
   "description": "Run threads on your own cloud computer with a Clean IP. Agents put sites and bots online and ask before important steps.",
   "license": "MIT",
@@ -28,8 +28,7 @@
     "skills": [
       "skills"
     ],
-    "app": "./app.tsx",
-    "host": "./host.ts"
+    "app": "./app.tsx"
   },
   "bbMarketplace": {
     "category": "cloud-and-remote",
@@ -45,12 +44,12 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@get-bb/plugin-sdk": "0.6.157",
     "@radix-ui/react-slot": "^1.5.0",
     "fflate": "^0.8.3",
     "zod": "^4.3.6"
   },
   "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.157",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
